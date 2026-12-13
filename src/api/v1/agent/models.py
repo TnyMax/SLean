@@ -36,9 +36,39 @@ class JobResponse(BaseModel):
     input_filenames: list[str] = []
     has_pdf: bool = False
     has_tex: bool = False
+    input_mode: str = "photo"
+    problem_statement: str = ""
 
 
 class PageLatexResponse(BaseModel):
     job_id: str
     page_number: int
     latex: str
+
+
+class StepModel(BaseModel):
+    number: int
+    page: int
+    latex: str
+
+
+class StepInput(BaseModel):
+    """One step as edited by the student on the confirmation screen."""
+
+    page: int = 1
+    latex: str
+
+
+class ConfirmRequest(BaseModel):
+    steps: list[StepInput]
+
+
+class StepsResponse(BaseModel):
+    job_id: str
+    status: JobStatus
+    input_mode: str
+    problem_statement: str
+    typed_solution: str | None = None  # only for text-mode jobs
+    total_pages: int
+    confirmed: bool
+    steps: list[StepModel]

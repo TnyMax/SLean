@@ -8,7 +8,9 @@ from sqlmodel import Field, SQLModel
 
 class JobStatus(str, Enum):
     PENDING = "pending"
-    PROCESSING = "processing"
+    PROCESSING = "processing"  # transcribing
+    AWAITING_CONFIRMATION = "awaiting_confirmation"  # paused at the human gate
+    CONFIRMED = "confirmed"  # steps frozen; ready for Lean verification
     COMPLETED = "completed"
     FAILED = "failed"
 
@@ -22,5 +24,7 @@ class Job(SQLModel, table=True):
     completed_at: datetime | None = Field(default=None)
     error_message: str | None = Field(default=None)
     input_filenames: str = Field(default="[]")  # JSON list
+    input_mode: str = Field(default="photo")  # "photo" or "text"
+    problem_statement: str = Field(default="")  # official problem, text or LaTeX
     has_pdf: bool = Field(default=False)
     has_tex: bool = Field(default=False)

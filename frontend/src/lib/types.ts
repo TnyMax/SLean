@@ -1,4 +1,12 @@
-export type JobStatus = "pending" | "processing" | "completed" | "failed";
+export type JobStatus =
+  | "pending"
+  | "processing"
+  | "awaiting_confirmation"
+  | "confirmed"
+  | "completed"
+  | "failed";
+
+export type InputMode = "photo" | "text";
 
 export const EVENT_TYPES = [
   "job_started",
@@ -6,8 +14,10 @@ export const EVENT_TYPES = [
   "page_compiling",
   "page_compiled_ok",
   "page_fix_attempt",
+  "page_fix_rejected",
   "page_done",
   "finalizing",
+  "awaiting_confirmation",
   "job_completed",
   "job_failed",
 ] as const;
@@ -44,4 +54,23 @@ export interface JobResponse {
   input_filenames: string[];
   has_pdf: boolean;
   has_tex: boolean;
+  input_mode: InputMode;
+  problem_statement: string;
+}
+
+export interface Step {
+  number: number;
+  page: number;
+  latex: string;
+}
+
+export interface StepsResponse {
+  job_id: string;
+  status: JobStatus;
+  input_mode: InputMode;
+  problem_statement: string;
+  typed_solution: string | null;
+  total_pages: number;
+  confirmed: boolean;
+  steps: Step[];
 }

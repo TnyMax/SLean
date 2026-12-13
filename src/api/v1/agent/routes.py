@@ -2,13 +2,12 @@
 
 import asyncio
 import json
-import shutil
 import uuid
 import zipfile
 from pathlib import Path
-from typing import AsyncGenerator
+from typing import Annotated, AsyncGenerator
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sse_starlette.sse import EventSourceResponse
@@ -17,21 +16,33 @@ from agent.config import AgentConfig, DEFAULT_PREAMBLE
 from agent.graph import run_pipeline
 from agent.progress import EventType, ProgressEvent
 from agent.utils.page_markers import PAGE_MARKER_RE
+from agent.utils.steps import (
+    CONFIRMED_STEPS_FILENAME,
+    STEPS_FILENAME,
+    Step,
+    load_steps,
+    save_steps,
+)
 from api.v1.agent.models import (
+    ConfirmRequest,
     ConvertRequest,
     JobResponse,
     PageInfo,
     PageLatexResponse,
     PagesResponse,
+    StepModel,
+    StepsResponse,
 )
 from core.config import get_settings
 from db.engine import engine, get_session
+from db.models import Job, JobStatus
 from db.repository import JobRepository
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 preamble_router = APIRouter(prefix="/preamble", tags=["preamble"])
 
 JOBS_DIR = Path("data/jobs")
+TYPED_SOLUTION_FILENAME = "solution.txt"
 
 
 class JobEventStore:
@@ -74,15 +85,29 @@ def _get_job_dir(job_id: str) -> Path:
 
 @router.post("", response_model=JobResponse)
 async def create_job(
-    files: list[UploadFile],
+    files: Annotated[list[UploadFile] | None, File()] = None,
     config: str = Form("{}"),
+    problem_statement: str = Form(""),
+    typed_solution: str = Form(""),
     session: AsyncSession = Depends(get_session),
 ) -> JobResponse:
-    """Create a new conversion job.
+    """Create a new job from photos/scans OR a typed solution, plus the official problem.
 
-    Accepts multipart form with files and a JSON config string.
+    Accepts a multipart form: ``files`` or ``typed_solution`` (exactly one),
+    ``problem_statement`` (required) and a JSON ``config`` string.
     """
     req = ConvertRequest.model_validate_json(config)
+    problem_statement = problem_statement.strip()
+    typed_solution = typed_solution.strip()
+    uploads = [f for f in files or [] if f.filename]
+
+    if not problem_statement:
+        raise HTTPException(status_code=400, detail="The official problem statement is required")
+    if bool(uploads) == bool(typed_solution):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide either photos/scans or a typed solution (exactly one of them)",
+        )
 
     job_id = uuid.uuid4().hex[:12]
     job_dir = _get_job_dir(job_id)
@@ -92,20 +117,26 @@ async def create_job(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     filenames: list[str] = []
-    for f in files:
-        if not f.filename:
-            continue
-        dest = input_dir / f.filename
-        content = await f.read()
-        dest.write_bytes(content)
-        filenames.append(f.filename)
-
-    if not filenames:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        raise HTTPException(status_code=400, detail="No files uploaded")
+    if typed_solution:
+        input_mode = "text"
+        (input_dir / TYPED_SOLUTION_FILENAME).write_text(typed_solution, encoding="utf-8")
+        filenames.append(TYPED_SOLUTION_FILENAME)
+    else:
+        input_mode = "photo"
+        for f in uploads:
+            # Keep only the base name so a crafted filename can't escape input_dir
+            dest = input_dir / Path(f.filename).name
+            dest.write_bytes(await f.read())
+            filenames.append(dest.name)
 
     repo = JobRepository(session)
-    job = await repo.create(job_id=job_id, model=req.model, filenames=filenames)
+    job = await repo.create(
+        job_id=job_id,
+        model=req.model,
+        filenames=filenames,
+        input_mode=input_mode,
+        problem_statement=problem_statement,
+    )
 
     # Build resolved config for this job
     settings = get_settings()
@@ -124,21 +155,16 @@ async def create_job(
     _event_stores[job_id] = store
 
     # Spawn background task
-    asyncio.create_task(_run_job(job_id, agent_config, input_dir))
+    asyncio.create_task(_run_job(job_id, agent_config, input_dir, input_mode))
 
-    return JobResponse(
-        job_id=job.id,
-        status=job.status,
-        model=job.model,
-        created_at=job.created_at,
-        input_filenames=filenames,
-    )
+    return _build_job_response(job)
 
 
 async def _run_job(
     job_id: str,
     config: AgentConfig,
     input_dir: Path,
+    input_mode: str,
 ) -> None:
     """Background task that runs the pipeline and pushes events to the store."""
     store = _event_stores.get(job_id)
@@ -149,10 +175,12 @@ async def _run_job(
             await store.push(event)
         await _handle_db_event(job_id, event, output_dir)
 
-    file_paths = sorted(input_dir.iterdir())
-
     try:
-        await run_pipeline(file_paths, config, callback=callback)
+        if input_mode == "text":
+            typed_text = (input_dir / TYPED_SOLUTION_FILENAME).read_text(encoding="utf-8")
+            await run_pipeline([], config, callback=callback, typed_text=typed_text)
+        else:
+            await run_pipeline(sorted(input_dir.iterdir()), config, callback=callback)
     except Exception as exc:
         async with AsyncSession(engine) as session:
             await JobRepository(session).mark_failed(job_id, str(exc))
@@ -168,6 +196,13 @@ async def _handle_db_event(job_id: str, event: ProgressEvent, output_dir: Path) 
     if event.event_type == EventType.JOB_STARTED:
         async with AsyncSession(engine) as session:
             await JobRepository(session).mark_processing(job_id, event.total_pages)
+    elif event.event_type == EventType.AWAITING_CONFIRMATION:
+        async with AsyncSession(engine) as session:
+            await JobRepository(session).mark_awaiting_confirmation(
+                job_id,
+                has_pdf=(output_dir / "output.pdf").exists(),
+                has_tex=(output_dir / "output.tex").exists(),
+            )
     elif event.event_type == EventType.JOB_COMPLETED:
         async with AsyncSession(engine) as session:
             await JobRepository(session).mark_completed(
@@ -193,6 +228,8 @@ def _build_job_response(job) -> JobResponse:
         input_filenames=json.loads(job.input_filenames),
         has_pdf=job.has_pdf,
         has_tex=job.has_tex,
+        input_mode=job.input_mode,
+        problem_statement=job.problem_statement,
     )
 
 
@@ -375,4 +412,87 @@ async def get_page_latex(job_id: str, page_number: int) -> PageLatexResponse:
         job_id=job_id,
         page_number=page_number,
         latex=pages[page_number],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Confirmation gate: the student checks the transcribed steps before verification
+# ---------------------------------------------------------------------------
+
+
+@router.get("/{job_id}/steps", response_model=StepsResponse)
+async def get_job_steps(
+    job_id: str,
+    session: AsyncSession = Depends(get_session),
+) -> StepsResponse:
+    """Return the steps to review: confirmed steps if they exist, else the transcription."""
+    job = await JobRepository(session).get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    output_dir = _get_job_dir(job_id) / "output"
+    confirmed_path = output_dir / CONFIRMED_STEPS_FILENAME
+    confirmed = confirmed_path.exists()
+    steps_path = confirmed_path if confirmed else output_dir / STEPS_FILENAME
+    if not steps_path.exists():
+        raise HTTPException(status_code=404, detail="Steps are not ready yet")
+
+    return _build_steps_response(job, load_steps(steps_path), confirmed)
+
+
+@router.post("/{job_id}/confirm", response_model=StepsResponse)
+async def confirm_job_steps(
+    job_id: str,
+    body: ConfirmRequest,
+    session: AsyncSession = Depends(get_session),
+) -> StepsResponse:
+    """The human gate: freeze exactly the steps the student says they meant."""
+    repo = JobRepository(session)
+    job = await repo.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job.status != JobStatus.AWAITING_CONFIRMATION:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Job is '{job.status.value}', not awaiting confirmation",
+        )
+
+    if not body.steps:
+        raise HTTPException(status_code=400, detail="At least one step is required")
+    max_page = max(job.total_pages, 1)
+    for number, step in enumerate(body.steps, start=1):
+        if not step.latex.strip():
+            raise HTTPException(status_code=400, detail=f"Step {number} is empty")
+        if not 1 <= step.page <= max_page:
+            raise HTTPException(status_code=400, detail=f"Step {number} has an invalid page")
+
+    # Renumber on the server so the order the student saw is the order we store.
+    steps = [
+        Step(number=number, page=step.page, latex=step.latex.strip())
+        for number, step in enumerate(body.steps, start=1)
+    ]
+    # steps.json (the model's transcription) is kept, so every edit stays auditable.
+    save_steps(_get_job_dir(job_id) / "output" / CONFIRMED_STEPS_FILENAME, steps)
+    await repo.mark_confirmed(job_id)
+
+    # The commit expires the loaded row, so read it again before building the response.
+    job = await repo.get(job_id)
+    return _build_steps_response(job, steps, confirmed=True)
+
+
+def _build_steps_response(job: Job, steps: list[Step], confirmed: bool) -> StepsResponse:
+    typed_solution = None
+    if job.input_mode == "text":
+        typed_path = _get_job_dir(job.id) / "input" / TYPED_SOLUTION_FILENAME
+        typed_solution = typed_path.read_text(encoding="utf-8") if typed_path.exists() else ""
+
+    return StepsResponse(
+        job_id=job.id,
+        status=job.status,
+        input_mode=job.input_mode,
+        problem_statement=job.problem_statement,
+        typed_solution=typed_solution,
+        total_pages=job.total_pages,
+        confirmed=confirmed,
+        steps=[StepModel(number=s.number, page=s.page, latex=s.latex) for s in steps],
     )

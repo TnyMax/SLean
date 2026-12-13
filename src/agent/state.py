@@ -12,6 +12,8 @@ def _use_latest(a, b):
 
 
 class PipelineState(TypedDict, total=False):
+    # "photo": each page is a base64 PNG image. "text": one page holding the typed solution.
+    input_mode: Annotated[str, _use_latest]
     pages: list[str]
     config_dict: Annotated[dict, _use_latest]  # serialized AgentConfig scalars
     page_index: Annotated[int, _use_latest]
@@ -24,6 +26,7 @@ class PipelineState(TypedDict, total=False):
     errors: Annotated[list[dict], _use_latest]
     output_tex_path: Annotated[str, _use_latest]
     output_pdf_path: Annotated[str, _use_latest]
+    steps: Annotated[list[dict], _use_latest]  # numbered steps awaiting human confirmation
 
 
 def get_config(state: PipelineState) -> AgentConfig:

@@ -15,12 +15,21 @@ class JobRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def create(self, job_id: str, model: str, filenames: list[str]) -> Job:
+    async def create(
+        self,
+        job_id: str,
+        model: str,
+        filenames: list[str],
+        input_mode: str = "photo",
+        problem_statement: str = "",
+    ) -> Job:
         job = Job(
             id=job_id,
             status=JobStatus.PENDING,
             model=model,
             input_filenames=json.dumps(filenames),
+            input_mode=input_mode,
+            problem_statement=problem_statement,
         )
         self._session.add(job)
         await self._session.commit()
@@ -42,6 +51,22 @@ class JobRepository:
             return
         job.status = JobStatus.PROCESSING
         job.total_pages = total_pages
+        await self._session.commit()
+
+    async def mark_awaiting_confirmation(self, job_id: str, has_pdf: bool, has_tex: bool) -> None:
+        job = await self._require_job(job_id)
+        if job is None:
+            return
+        job.status = JobStatus.AWAITING_CONFIRMATION
+        job.has_pdf = has_pdf
+        job.has_tex = has_tex
+        await self._session.commit()
+
+    async def mark_confirmed(self, job_id: str) -> None:
+        job = await self._require_job(job_id)
+        if job is None:
+            return
+        job.status = JobStatus.CONFIRMED
         await self._session.commit()
 
     async def mark_completed(self, job_id: str, has_pdf: bool, has_tex: bool) -> None:

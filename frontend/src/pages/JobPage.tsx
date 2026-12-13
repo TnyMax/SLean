@@ -16,6 +16,11 @@ import {
   FilterX,
 } from "lucide-react";
 import { useCopyToClipboard } from "@/lib/hooks";
+import {
+  ConfirmedStepsView,
+  ConfirmStepsView,
+} from "@/components/ConfirmStepsView";
+import { PageImagePanel } from "@/components/PageImagePanel";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
@@ -28,14 +33,13 @@ import {
   downloadUrl,
   getJobPages,
   getPageLatex,
-  pageImageUrl,
 } from "@/lib/api";
 import type { ProgressEvent, JobResponse } from "@/lib/types";
 
 function humanStatus(event: ProgressEvent): string {
   switch (event.event_type) {
     case "job_started":
-      return `Starting conversion of ${event.total_pages} page${event.total_pages !== 1 ? "s" : ""}...`;
+      return `Starting transcription of ${event.total_pages} page${event.total_pages !== 1 ? "s" : ""}...`;
     case "page_generating":
       return `Transcribing page ${event.page} of ${event.total_pages}...`;
     case "page_compiling":
@@ -43,11 +47,15 @@ function humanStatus(event: ProgressEvent): string {
     case "page_compiled_ok":
       return `Page ${event.page} compiled successfully`;
     case "page_fix_attempt":
-      return `Fixing compilation errors on page ${event.page} (attempt ${event.retry} of ${event.max_retries})...`;
+      return `Fixing LaTeX syntax on page ${event.page} (attempt ${event.retry} of ${event.max_retries})...`;
+    case "page_fix_rejected":
+      return `Rejected a fix on page ${event.page}: it changed your mathematics`;
     case "page_done":
       return `Page ${event.page} of ${event.total_pages} done`;
     case "finalizing":
       return "Assembling final document...";
+    case "awaiting_confirmation":
+      return "Ready for you to check";
     case "job_completed":
       return "Conversion complete";
     case "job_failed":
@@ -74,7 +82,7 @@ function ProcessingView({
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           <Loader2 className="h-5 w-5 animate-spin" />
-          Converting
+          Transcribing
         </CardTitle>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -172,22 +180,11 @@ function ReviewTab({ jobId }: { jobId: string }) {
       {/* Side-by-side layout: stacks vertically on narrow screens */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* Left: Original page image */}
-        <Card>
-          <CardHeader className="py-3 px-4">
-            <CardTitle className="text-sm font-medium text-muted-foreground">
-              Original (Page {currentPage})
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="p-2">
-            <div className="overflow-auto max-h-[70vh] rounded border bg-muted/30">
-              <img
-                src={pageImageUrl(jobId, currentPage)}
-                alt={`Original page ${currentPage}`}
-                className="w-full h-auto"
-              />
-            </div>
-          </CardContent>
-        </Card>
+        <PageImagePanel
+          jobId={jobId}
+          page={currentPage}
+          totalPages={totalPages}
+        />
 
         {/* Right: Generated LaTeX for this page */}
         <Card>
@@ -565,14 +562,25 @@ function FailedView({ errorMessage }: { errorMessage: string }) {
   );
 }
 
+type ViewStatus =
+  | "loading"
+  | "processing"
+  | "awaiting_confirmation"
+  | "confirmed"
+  | "completed"
+  | "failed";
+
+/** Statuses where the pipeline is not running, so there is nothing to stream. */
+const SETTLED = ["awaiting_confirmation", "confirmed", "completed"] as const;
+const isSettled = (s: string): s is (typeof SETTLED)[number] =>
+  (SETTLED as readonly string[]).includes(s);
+
 export function JobPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const [job, setJob] = useState<JobResponse | null>(null);
   const [latestEvent, setLatestEvent] = useState<ProgressEvent | null>(null);
-  const [status, setStatus] = useState<
-    "loading" | "processing" | "completed" | "failed"
-  >("loading");
+  const [status, setStatus] = useState<ViewStatus>("loading");
   const [errorMessage, setErrorMessage] = useState("");
   const unsubRef = useRef<(() => void) | null>(null);
 
@@ -585,8 +593,8 @@ export function JobPage() {
       .then((j) => {
         if (cancelled) return;
         setJob(j);
-        if (j.status === "completed") {
-          setStatus("completed");
+        if (isSettled(j.status)) {
+          setStatus(j.status);
           return;
         }
         if (j.status === "failed") {
@@ -603,7 +611,9 @@ export function JobPage() {
           (event: ProgressEvent) => {
             if (cancelled) return;
             setLatestEvent(event);
-            if (event.event_type === "job_completed") {
+            if (event.event_type === "awaiting_confirmation") {
+              setStatus("awaiting_confirmation");
+            } else if (event.event_type === "job_completed") {
               // Refetch job to get has_pdf/has_tex
               getJob(id).then((updated) => {
                 if (cancelled) return;
@@ -622,7 +632,7 @@ export function JobPage() {
             getJob(id).then((j) => {
               if (cancelled) return;
               setJob(j);
-              if (j.status === "completed") setStatus("completed");
+              if (isSettled(j.status)) setStatus(j.status);
               else if (j.status === "failed") {
                 setStatus("failed");
                 setErrorMessage(j.error_message ?? "Unknown error");
@@ -652,7 +662,7 @@ export function JobPage() {
 
   return (
     <div
-      className={`container mx-auto py-8 px-4 ${status === "completed" ? "max-w-7xl" : "max-w-4xl"}`}
+      className={`container mx-auto py-8 px-4 ${isSettled(status) ? "max-w-7xl" : "max-w-4xl"}`}
     >
       <Button variant="ghost" size="sm" className="mb-6 -ml-2" asChild>
         <Link to="/">
@@ -662,6 +672,13 @@ export function JobPage() {
       </Button>
 
       {status === "processing" && <ProcessingView latestEvent={latestEvent} />}
+      {status === "awaiting_confirmation" && id && (
+        <ConfirmStepsView
+          jobId={id}
+          onConfirmed={() => setStatus("confirmed")}
+        />
+      )}
+      {status === "confirmed" && id && <ConfirmedStepsView jobId={id} />}
       {status === "completed" && job && <ResultView job={job} />}
       {status === "failed" && <FailedView errorMessage={errorMessage} />}
     </div>

@@ -2,6 +2,7 @@
 
 import asyncio
 import shutil
+from dataclasses import asdict
 from pathlib import Path
 
 from langgraph.graph import END, StateGraph
@@ -10,7 +11,9 @@ from tenacity import retry, stop_after_attempt, wait_exponential
 from agent.config import AgentConfig
 from agent.progress import EventType, ProgressCallback, ProgressEvent, emit, set_progress_callback
 from agent.state import PipelineState, get_config
+from agent.utils.fidelity import fix_is_faithful
 from agent.utils.page_markers import prepend_page_marker
+from agent.utils.steps import STEPS_FILENAME, save_steps, split_steps
 from agent.utils.text import strip_code_fences
 from clients.llm.client import acompletion
 from compiler.compiler import compile_latex
@@ -48,7 +51,7 @@ async def transcribe_page(
                 "text": (
                     "Here is the LaTeX body from previous pages (last "
                     f"{config.context_lines} lines):\n```latex\n{tail}\n```\n"
-                    "Continue typesetting the next page shown in the image."
+                    "Continue with the next step on the page shown in the image."
                 ),
             }
         )
@@ -57,7 +60,10 @@ async def transcribe_page(
         [
             {
                 "type": "text",
-                "text": "Typeset the handwritten math notes in this image into LaTeX body content.",
+                "text": (
+                    "Transcribe the student's handwritten solution on this page into "
+                    "LaTeX proof steps, exactly as written, including any mistakes."
+                ),
             },
             {
                 "type": "image_url",
@@ -74,6 +80,33 @@ async def transcribe_page(
         {"role": "user", "content": user_content},
     ]
 
+    text = await acompletion(
+        model=config.model,
+        messages=messages,
+        temperature=config.temperature,
+        max_tokens=config.max_tokens,
+        api_key=config.api_key,
+    )
+    return strip_code_fences(text)
+
+
+@retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=1, min=2, max=30),
+    reraise=True,
+)
+async def transcribe_text(typed_text: str, system_prompt: str, config: AgentConfig) -> str:
+    """Send a typed plain-text solution to the LLM and return LaTeX steps."""
+    messages: list[dict] = [
+        {"role": "system", "content": system_prompt},
+        {
+            "role": "user",
+            "content": (
+                "Convert this typed solution into LaTeX proof steps, exactly as written, "
+                f"including any mistakes.\n\n<solution>\n{typed_text}\n</solution>"
+            ),
+        },
+    ]
     text = await acompletion(
         model=config.model,
         messages=messages,
@@ -110,7 +143,7 @@ async def fix_latex(
                 f"The following LaTeX source has compilation errors:\n\n"
                 f"```latex\n{latex_source}\n```\n\n"
                 f"Errors:\n{error_text}\n\n"
-                f"Return ONLY the corrected complete LaTeX source."
+                f"Return ONLY the corrected LaTeX body of this page."
             ),
         },
     ]
@@ -148,7 +181,7 @@ async def generate_latex_node(state: PipelineState) -> dict:
     config = get_config(state)
     page_idx = state["page_index"]
     total = len(state["pages"])
-    page_b64 = state["pages"][page_idx]
+    page = state["pages"][page_idx]  # base64 image (photo mode) or typed text (text mode)
 
     logger.info("Generating LaTeX for page %d/%d", page_idx + 1, total)
     await emit(
@@ -161,19 +194,26 @@ async def generate_latex_node(state: PipelineState) -> dict:
     )
 
     accumulated_body = state.get("accumulated_body", "")
-    open_envs = open_environments(accumulated_body) if accumulated_body else []
 
-    system_prompt = config.render_transcribe_prompt(
-        page_number=page_idx + 1,
-        open_envs=open_envs,
-    )
-
-    latex = await transcribe_page(
-        image_b64=page_b64,
-        system_prompt=system_prompt,
-        config=config,
-        context_latex=accumulated_body,
-    )
+    if state.get("input_mode") == "text":
+        # Text path: the single "page" is the student's typed solution.
+        latex = await transcribe_text(
+            typed_text=page,
+            system_prompt=config.render_transcribe_text_prompt(),
+            config=config,
+        )
+    else:
+        open_envs = open_environments(accumulated_body) if accumulated_body else []
+        system_prompt = config.render_transcribe_prompt(
+            page_number=page_idx + 1,
+            open_envs=open_envs,
+        )
+        latex = await transcribe_page(
+            image_b64=page,
+            system_prompt=system_prompt,
+            config=config,
+            context_latex=accumulated_body,
+        )
 
     latex = strip_preamble_from_body(latex)
     new_body = prepend_page_marker(page_idx + 1, latex, accumulated_body)
@@ -279,6 +319,23 @@ async def fix_latex_node(state: PipelineState) -> dict:
     )
 
     fixed_page = strip_preamble_from_body(fixed_page)
+
+    # Fidelity guard: a fix may repair syntax only. If the maths changed, keep the
+    # student's original LaTeX (even if it doesn't compile) and let a human fix it.
+    if not fix_is_faithful(state["current_page_latex"], fixed_page):
+        logger.warning("Rejected fix for page %d: it changed the mathematics", page_idx + 1)
+        await emit(
+            ProgressEvent(
+                event_type=EventType.PAGE_FIX_REJECTED,
+                page=page_idx + 1,
+                total_pages=total,
+                retry=retry_count,
+                max_retries=config.max_retries,
+                message=f"Rejected a fix on page {page_idx + 1}: it changed the mathematics",
+            )
+        )
+        return {"retry_count": retry_count}
+
     new_body = prepend_page_marker(page_idx + 1, fixed_page, state["base_body"])
 
     return {
@@ -353,6 +410,15 @@ async def finalize_node(state: PipelineState) -> dict:
     }
 
 
+async def extract_steps_node(state: PipelineState) -> dict:
+    """Split the final LaTeX into numbered steps and save them for the confirmation screen."""
+    config = get_config(state)
+    steps = split_steps(state["accumulated_body"])
+    save_steps(config.output_dir / STEPS_FILENAME, steps)
+    logger.info("Extracted %d step(s)", len(steps))
+    return {"steps": [asdict(step) for step in steps]}
+
+
 # ---------------------------------------------------------------------------
 # Routing
 # ---------------------------------------------------------------------------
@@ -391,6 +457,7 @@ def build_graph() -> StateGraph:
     graph.add_node("fix_latex", fix_latex_node)
     graph.add_node("advance_page", advance_page_node)
     graph.add_node("finalize", finalize_node)
+    graph.add_node("extract_steps", extract_steps_node)
 
     graph.set_entry_point("preprocess")
     graph.add_edge("preprocess", "generate_latex")
@@ -416,7 +483,8 @@ def build_graph() -> StateGraph:
         },
     )
 
-    graph.add_edge("finalize", END)
+    graph.add_edge("finalize", "extract_steps")
+    graph.add_edge("extract_steps", END)
 
     return graph
 
@@ -430,16 +498,23 @@ async def run_pipeline(
     file_paths: list[Path],
     config: AgentConfig,
     callback: ProgressCallback | None = None,
+    typed_text: str | None = None,
 ) -> PipelineState:
-    """Run the full conversion pipeline on the given input files."""
+    """Transcribe photos/scans (*file_paths*) or a typed solution (*typed_text*) into steps.
+
+    Ends by emitting AWAITING_CONFIRMATION: nothing is verified until a human confirms.
+    """
     if callback is not None:
         set_progress_callback(callback)
 
-    # Save page images alongside output for the review UI
-    pages_dir = config.output_dir / "pages"
-    pages = load_pages(file_paths, config.dpi, save_dir=pages_dir)
+    if typed_text is not None:
+        input_mode, pages = "text", [typed_text]
+    else:
+        # Save page images alongside output for the review UI
+        pages_dir = config.output_dir / "pages"
+        input_mode, pages = "photo", load_pages(file_paths, config.dpi, save_dir=pages_dir)
 
-    logger.info("Loaded %d page(s) from %d file(s)", len(pages), len(file_paths))
+    logger.info("Loaded %d page(s) in %s mode", len(pages), input_mode)
 
     await emit(
         ProgressEvent(
@@ -453,6 +528,7 @@ async def run_pipeline(
     compiled = graph.compile()
 
     initial_state: PipelineState = {
+        "input_mode": input_mode,
         "pages": pages,
         "config_dict": config.to_state_dict(),
         "page_index": 0,
@@ -464,6 +540,7 @@ async def run_pipeline(
         "errors": [],
         "output_tex_path": "",
         "output_pdf_path": "",
+        "steps": [],
     }
 
     try:
@@ -479,9 +556,9 @@ async def run_pipeline(
 
     await emit(
         ProgressEvent(
-            event_type=EventType.JOB_COMPLETED,
+            event_type=EventType.AWAITING_CONFIRMATION,
             total_pages=len(pages),
-            message="Conversion complete",
+            message=f"Transcribed {len(final_state['steps'])} step(s); waiting for confirmation",
             extra={
                 "output_tex_path": final_state.get("output_tex_path", ""),
                 "output_pdf_path": final_state.get("output_pdf_path", ""),

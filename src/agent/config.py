@@ -68,6 +68,9 @@ class AgentConfig:
 
     # Prompt templates (raw Jinja2 strings, overridable)
     transcribe_template: str = field(default_factory=lambda: _load_prompt("transcribe"))
+    transcribe_text_template: str = field(default_factory=lambda: _load_prompt("transcribe_text"))
+    # Faithfulness + step-splitting rules shared by the photo and text prompts
+    step_rules_template: str = field(default_factory=lambda: _load_prompt("step_rules"))
     fix_errors_template: str = field(default_factory=lambda: _load_prompt("fix_errors"))
 
     # Metadata
@@ -102,7 +105,16 @@ class AgentConfig:
     def render_transcribe_prompt(self, page_number: int, open_envs: list[str]) -> str:
         """Render the transcription system prompt from stored template."""
         template = _jinja_env.from_string(self.transcribe_template)
-        return template.render(page_number=page_number, open_envs=open_envs)
+        return template.render(
+            page_number=page_number,
+            open_envs=open_envs,
+            step_rules=self.step_rules_template,
+        )
+
+    def render_transcribe_text_prompt(self) -> str:
+        """Render the system prompt for converting a typed solution into LaTeX steps."""
+        template = _jinja_env.from_string(self.transcribe_text_template)
+        return template.render(step_rules=self.step_rules_template)
 
     def render_fix_errors_prompt(self) -> str:
         """Render the fix-errors system prompt from stored template."""

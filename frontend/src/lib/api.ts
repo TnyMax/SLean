@@ -1,5 +1,10 @@
 import { EVENT_TYPES } from "./types";
-import type { JobResponse, PagesResponse, ProgressEvent } from "./types";
+import type {
+  JobResponse,
+  PagesResponse,
+  ProgressEvent,
+  StepsResponse,
+} from "./types";
 
 const API_BASE = "/api/v1";
 
@@ -15,8 +20,9 @@ export async function listJobs(): Promise<JobResponse[]> {
   return res.json();
 }
 
+/** Start a job from photos/scans OR a typed solution, plus the official problem. */
 export async function createJob(
-  files: File[],
+  input: { problemStatement: string; files?: File[]; typedSolution?: string },
   config: {
     model?: string;
     api_key?: string;
@@ -26,8 +32,12 @@ export async function createJob(
   },
 ): Promise<JobResponse> {
   const form = new FormData();
-  for (const file of files) {
+  form.append("problem_statement", input.problemStatement);
+  for (const file of input.files ?? []) {
     form.append("files", file);
+  }
+  if (input.typedSolution) {
+    form.append("typed_solution", input.typedSolution);
   }
   form.append("config", JSON.stringify(config));
 
@@ -70,7 +80,8 @@ export function subscribeToJob(
     onEvent(data);
     if (
       data.event_type === "job_completed" ||
-      data.event_type === "job_failed"
+      data.event_type === "job_failed" ||
+      data.event_type === "awaiting_confirmation"
     ) {
       source.close();
       onDone?.();
@@ -111,4 +122,27 @@ export async function getPageLatex(
 
 export function pageImageUrl(jobId: string, pageNumber: number): string {
   return `${API_BASE}/jobs/${jobId}/pages/${pageNumber}/image`;
+}
+
+export async function getSteps(jobId: string): Promise<StepsResponse> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}/steps`);
+  if (!res.ok) throw new Error("Failed to fetch steps");
+  return res.json();
+}
+
+/** The confirmation gate: send the steps exactly as the student approved them. */
+export async function confirmSteps(
+  jobId: string,
+  steps: { page: number; latex: string }[],
+): Promise<StepsResponse> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}/confirm`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ steps }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || "Failed to confirm steps");
+  }
+  return res.json();
 }

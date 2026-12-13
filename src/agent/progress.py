@@ -12,8 +12,10 @@ class EventType(str, Enum):
     PAGE_COMPILING = "page_compiling"
     PAGE_COMPILED_OK = "page_compiled_ok"
     PAGE_FIX_ATTEMPT = "page_fix_attempt"
+    PAGE_FIX_REJECTED = "page_fix_rejected"  # the fix changed the maths, so we discarded it
     PAGE_DONE = "page_done"
     FINALIZING = "finalizing"
+    AWAITING_CONFIRMATION = "awaiting_confirmation"  # transcription done; human must confirm
     JOB_COMPLETED = "job_completed"
     JOB_FAILED = "job_failed"
 
