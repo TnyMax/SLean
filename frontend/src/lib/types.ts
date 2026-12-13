@@ -3,6 +3,9 @@ export type JobStatus =
   | "processing"
   | "awaiting_confirmation"
   | "confirmed"
+  | "formalizing"
+  | "awaiting_statement"
+  | "verifying"
   | "completed"
   | "failed";
 
@@ -56,6 +59,7 @@ export interface JobResponse {
   has_tex: boolean;
   input_mode: InputMode;
   problem_statement: string;
+  has_report: boolean;
 }
 
 export interface Step {
@@ -73,4 +77,31 @@ export interface StepsResponse {
   total_pages: number;
   confirmed: boolean;
   steps: Step[];
+}
+
+export type Verdict = "VERIFIED" | "ERROR_FOUND" | "UNDECIDED";
+
+/** The problem as a Lean theorem: `theorem problem <binders> : <goal>`. */
+export interface LeanStatement {
+  binders: string;
+  goal: string;
+  signature: string;
+  compiles: boolean;
+  errors: string[];
+  locked: boolean;
+}
+
+export interface StepVerdict {
+  number: number; // 0 for the conclusion
+  verdict: Verdict;
+  feedback: string;
+  lean: string;
+}
+
+export interface VerificationReport {
+  statement: { binders: string; goal: string };
+  steps: StepVerdict[];
+  conclusion: StepVerdict;
+  proof_verified: boolean;
+  lean_source: string;
 }

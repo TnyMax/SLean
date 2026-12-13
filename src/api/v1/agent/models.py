@@ -38,6 +38,7 @@ class JobResponse(BaseModel):
     has_tex: bool = False
     input_mode: str = "photo"
     problem_statement: str = ""
+    has_report: bool = False  # a Lean verification report exists
 
 
 class PageLatexResponse(BaseModel):
@@ -72,3 +73,38 @@ class StepsResponse(BaseModel):
     total_pages: int
     confirmed: bool
     steps: list[StepModel]
+
+
+class LeanStatementModel(BaseModel):
+    binders: str
+    goal: str
+
+
+class StatementResponse(BaseModel):
+    binders: str
+    goal: str
+    signature: str  # the full "theorem problem … : …" line
+    compiles: bool
+    errors: list[str]
+    locked: bool
+
+
+class ConfirmStatementRequest(BaseModel):
+    binders: str
+    goal: str
+    config: ConvertRequest = ConvertRequest()
+
+
+class StepVerdictModel(BaseModel):
+    number: int
+    verdict: str  # VERIFIED | ERROR_FOUND | UNDECIDED
+    feedback: str
+    lean: str
+
+
+class ReportResponse(BaseModel):
+    statement: LeanStatementModel
+    steps: list[StepVerdictModel]
+    conclusion: StepVerdictModel
+    proof_verified: bool
+    lean_source: str

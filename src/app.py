@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from api.v1.agent.routes import preamble_router, router as agent_router
+from api.v1.agent.verification_routes import router as verification_router
 from db.engine import init_db
 
 
@@ -34,6 +35,7 @@ app.add_middleware(
 
 app.include_router(agent_router, prefix="/api/v1")
 app.include_router(preamble_router, prefix="/api/v1")
+app.include_router(verification_router, prefix="/api/v1")
 
 # Serve frontend static files if built.
 # Resolved relative to cwd — both local dev (`uv run notes2latex serve` from project root)

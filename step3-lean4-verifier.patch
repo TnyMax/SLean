@@ -1,0 +1,2298 @@
+diff --git a/frontend/src/components/ConfirmStepsView.tsx b/frontend/src/components/ConfirmStepsView.tsx
+index 1b16fb7..b85eabf 100644
+--- a/frontend/src/components/ConfirmStepsView.tsx
++++ b/frontend/src/components/ConfirmStepsView.tsx
+@@ -1,10 +1,8 @@
+ import { useEffect, useState } from "react";
+-import { Link } from "react-router-dom";
+ import {
+   AlertTriangle,
+   CheckCircle2,
+   Loader2,
+-  Lock,
+   Plus,
+   Trash2,
+ } from "lucide-react";
+@@ -284,56 +282,3 @@ export function ConfirmStepsView({
+     </div>
+   );
+ }
+-
+-/** Read-only view of the locked steps after confirmation. */
+-export function ConfirmedStepsView({ jobId }: { jobId: string }) {
+-  const [review, setReview] = useState<StepsResponse | null>(null);
+-
+-  useEffect(() => {
+-    getSteps(jobId)
+-      .then(setReview)
+-      .catch(() => setReview(null));
+-  }, [jobId]);
+-
+-  if (!review) {
+-    return (
+-      <p className="text-sm text-muted-foreground text-center">Loading...</p>
+-    );
+-  }
+-
+-  return (
+-    <div className="space-y-4">
+-      <Card className="border-green-300">
+-        <CardHeader>
+-          <CardTitle className="flex items-center gap-2 text-green-700">
+-            <Lock className="h-5 w-5" />
+-            Solution confirmed
+-          </CardTitle>
+-          <CardDescription>
+-            {review.steps.length} step{review.steps.length !== 1 ? "s" : ""}{" "}
+-            locked. Lean 4 verification starts from this exact text.
+-          </CardDescription>
+-        </CardHeader>
+-        <CardContent className="space-y-4">
+-          <ProblemStatement latex={review.problem_statement} />
+-          <ol className="space-y-2">
+-            {review.steps.map((s) => (
+-              <li
+-                key={s.number}
+-                className="flex gap-3 rounded-md border px-3 py-2"
+-              >
+-                <span className="text-sm font-semibold w-14 shrink-0">
+-                  Step {s.number}
+-                </span>
+-                <MathPreview latex={s.latex} />
+-              </li>
+-            ))}
+-          </ol>
+-        </CardContent>
+-      </Card>
+-      <Button asChild className="w-full">
+-        <Link to="/">Check another solution</Link>
+-      </Button>
+-    </div>
+-  );
+-}
+diff --git a/frontend/src/components/VerificationView.tsx b/frontend/src/components/VerificationView.tsx
+new file mode 100644
+index 0000000..c749ac9
+--- /dev/null
++++ b/frontend/src/components/VerificationView.tsx
+@@ -0,0 +1,371 @@
++import { useCallback, useEffect, useRef, useState } from "react";
++import { Link } from "react-router-dom";
++import { CheckCircle2, CircleHelp, CircleX, Loader2, Lock } from "lucide-react";
++import { Badge } from "@/components/ui/badge";
++import { Button } from "@/components/ui/button";
++import {
++  Card,
++  CardContent,
++  CardDescription,
++  CardHeader,
++  CardTitle,
++} from "@/components/ui/card";
++import { Input } from "@/components/ui/input";
++import { Label } from "@/components/ui/label";
++import { MathPreview } from "@/components/MathPreview";
++import {
++  confirmStatement,
++  getReport,
++  getStatement,
++  getSteps,
++  startFormalization,
++} from "@/lib/api";
++import type {
++  LeanStatement,
++  StepsResponse,
++  StepVerdict,
++  Verdict,
++  VerificationReport,
++} from "@/lib/types";
++
++export type VerificationStatus =
++  | "confirmed"
++  | "formalizing"
++  | "awaiting_statement"
++  | "verifying"
++  | "completed";
++
++const VERDICTS: Record<
++  Verdict,
++  { label: string; className: string; Icon: typeof CheckCircle2 }
++> = {
++  VERIFIED: {
++    label: "Verified",
++    className: "text-green-700 border-green-300 bg-green-50",
++    Icon: CheckCircle2,
++  },
++  ERROR_FOUND: {
++    label: "Error Found",
++    className: "text-red-700 border-red-300 bg-red-50",
++    Icon: CircleX,
++  },
++  UNDECIDED: {
++    label: "Undecided",
++    className: "text-slate-600 border-slate-300 bg-slate-50",
++    Icon: CircleHelp,
++  },
++};
++
++const message = (err: unknown) =>
++  err instanceof Error ? err.message : "Something went wrong";
++
++function VerdictBadge({ verdict }: { verdict: Verdict }) {
++  const { label, className, Icon } = VERDICTS[verdict];
++  return (
++    <Badge variant="outline" className={className}>
++      <Icon className="mr-1 h-3 w-3" />
++      {label}
++    </Badge>
++  );
++}
++
++function Spinner({ text }: { text: string }) {
++  return (
++    <p className="flex items-center gap-2 text-sm text-muted-foreground">
++      <Loader2 className="h-4 w-4 animate-spin" />
++      {text}
++    </p>
++  );
++}
++
++/** Shows the proposed Lean statement; the student may edit it, then confirms it. */
++function StatementEditor({
++  jobId,
++  statement,
++  onConfirmed,
++  onRetranslate,
++}: {
++  jobId: string;
++  statement: LeanStatement;
++  onConfirmed: () => void;
++  onRetranslate: () => void;
++}) {
++  const [binders, setBinders] = useState(statement.binders);
++  const [goal, setGoal] = useState(statement.goal);
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState("");
++
++  const edited = binders !== statement.binders || goal !== statement.goal;
++  const preview = ["theorem problem", binders.trim(), ":", goal.trim()]
++    .filter(Boolean)
++    .join(" ");
++
++  const confirm = async () => {
++    setBusy(true);
++    setError("");
++    try {
++      await confirmStatement(jobId, binders, goal);
++      onConfirmed();
++    } catch (err) {
++      setError(message(err));
++      setBusy(false);
++    }
++  };
++
++  return (
++    <div className="space-y-3">
++      <pre className="text-sm bg-muted rounded-md p-3 overflow-x-auto font-mono">
++        {preview}
++      </pre>
++      {!statement.compiles && !edited && (
++        <p className="text-sm text-destructive">
++          Lean rejected this translation: {statement.errors[0]}. Edit it below
++          or translate again.
++        </p>
++      )}
++      <div className="grid gap-3 sm:grid-cols-2">
++        <div className="space-y-1">
++          <Label htmlFor="binders">Variables and hypotheses</Label>
++          <Input
++            id="binders"
++            value={binders}
++            onChange={(e) => setBinders(e.target.value)}
++            className="font-mono text-sm"
++          />
++        </div>
++        <div className="space-y-1">
++          <Label htmlFor="goal">Goal</Label>
++          <Input
++            id="goal"
++            value={goal}
++            onChange={(e) => setGoal(e.target.value)}
++            className="font-mono text-sm"
++          />
++        </div>
++      </div>
++      <p className="text-xs text-muted-foreground">
++        Check that this says exactly what the problem says: no extra assumptions
++        and nothing weaker. Your steps are checked against it.
++      </p>
++      {error && <p className="text-sm text-destructive">{error}</p>}
++      <div className="flex flex-wrap gap-2">
++        <Button
++          onClick={confirm}
++          disabled={busy || !goal.trim() || (!statement.compiles && !edited)}
++        >
++          {busy ? (
++            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
++          ) : (
++            <Lock className="mr-2 h-4 w-4" />
++          )}
++          {busy && edited
++            ? "Checking with Lean..."
++            : "Confirm: this is the problem"}
++        </Button>
++        <Button variant="outline" onClick={onRetranslate} disabled={busy}>
++          Translate again
++        </Button>
++      </div>
++    </div>
++  );
++}
++
++function OverallResult({ report }: { report: VerificationReport }) {
++  const firstError = report.steps.find((s) => s.verdict === "ERROR_FOUND");
++  if (report.proof_verified) {
++    return (
++      <p className="text-green-700 font-medium">
++        Lean verified the whole proof.
++      </p>
++    );
++  }
++  if (firstError) {
++    return (
++      <p className="text-red-700 font-medium">
++        Lean found an error in step {firstError.number}.
++      </p>
++    );
++  }
++  return (
++    <p className="text-muted-foreground font-medium">
++      Not fully verified: Lean could not decide every step.
++    </p>
++  );
++}
++
++/**
++ * Everything after the steps are confirmed: the Lean statement gate, then each step
++ * with its verdict. The parent page polls the job and passes in its status.
++ */
++export function VerificationView({
++  jobId,
++  status,
++  errorMessage,
++  onStatusChange,
++}: {
++  jobId: string;
++  status: VerificationStatus;
++  errorMessage: string | null;
++  onStatusChange: (status: VerificationStatus) => void;
++}) {
++  const [review, setReview] = useState<StepsResponse | null>(null);
++  const [statement, setStatement] = useState<LeanStatement | null>(null);
++  const [report, setReport] = useState<VerificationReport | null>(null);
++  const [actionError, setActionError] = useState("");
++
++  useEffect(() => {
++    getSteps(jobId)
++      .then(setReview)
++      .catch(() => setReview(null));
++  }, [jobId]);
++
++  useEffect(() => {
++    if (status === "confirmed" || status === "formalizing") return;
++    getStatement(jobId)
++      .then(setStatement)
++      .catch(() => setStatement(null));
++    if (status === "completed") {
++      getReport(jobId)
++        .then(setReport)
++        .catch(() => setReport(null));
++    }
++  }, [jobId, status]);
++
++  const translate = useCallback(() => {
++    startFormalization(jobId)
++      .then(() => onStatusChange("formalizing"))
++      .catch((err) => setActionError(message(err)));
++  }, [jobId, onStatusChange]);
++
++  // Start translating on first arrival, but not again after a failure.
++  const autoStarted = useRef(false);
++  useEffect(() => {
++    if (status === "confirmed" && !errorMessage && !autoStarted.current) {
++      autoStarted.current = true;
++      translate();
++    }
++  }, [status, errorMessage, translate]);
++
++  const verdictFor = (n: number): StepVerdict | undefined =>
++    report?.steps.find((s) => s.number === n);
++  const shownError = actionError || errorMessage;
++
++  return (
++    <div className="space-y-4">
++      <Card>
++        <CardHeader>
++          <CardTitle className="flex items-center gap-2">
++            {(status === "verifying" || status === "completed") && (
++              <Lock className="h-4 w-4" />
++            )}
++            Formal problem statement (Lean 4)
++          </CardTitle>
++          <CardDescription>
++            {review && <MathPreview latex={review.problem_statement} />}
++          </CardDescription>
++        </CardHeader>
++        <CardContent className="space-y-3">
++          {shownError && (
++            <p className="text-sm text-destructive">{shownError}</p>
++          )}
++          {status === "confirmed" &&
++            (shownError ? (
++              <Button onClick={translate}>Translate into Lean again</Button>
++            ) : (
++              <Spinner text="Starting..." />
++            ))}
++          {status === "formalizing" && (
++            <Spinner text="Translating the problem into Lean 4 and checking it compiles..." />
++          )}
++          {status === "awaiting_statement" && statement && (
++            <StatementEditor
++              key={statement.signature}
++              jobId={jobId}
++              statement={statement}
++              onConfirmed={() => onStatusChange("verifying")}
++              onRetranslate={translate}
++            />
++          )}
++          {(status === "verifying" || status === "completed") && statement && (
++            <pre className="text-sm bg-muted rounded-md p-3 overflow-x-auto font-mono">
++              {statement.signature}
++            </pre>
++          )}
++        </CardContent>
++      </Card>
++
++      <Card>
++        <CardHeader>
++          <CardTitle>Your steps</CardTitle>
++          <CardDescription>
++            Each step is checked against the problem&apos;s hypotheses and the
++            steps before it.
++          </CardDescription>
++        </CardHeader>
++        <CardContent className="space-y-2">
++          {status === "verifying" && (
++            <Spinner text="Lean is checking your steps..." />
++          )}
++          {report && <OverallResult report={report} />}
++          <ol className="space-y-2">
++            {review?.steps.map((step) => {
++              const verdict = verdictFor(step.number);
++              return (
++                <li
++                  key={step.number}
++                  className="rounded-md border px-3 py-2 space-y-1"
++                >
++                  <div className="flex items-start gap-3">
++                    <span className="text-sm font-semibold w-14 shrink-0">
++                      Step {step.number}
++                    </span>
++                    <MathPreview latex={step.latex} className="flex-1" />
++                    {verdict && <VerdictBadge verdict={verdict.verdict} />}
++                  </div>
++                  {verdict && (
++                    <div className="pl-[4.25rem] space-y-1">
++                      <p className="text-sm text-muted-foreground">
++                        {verdict.feedback}
++                      </p>
++                      {verdict.lean && (
++                        <code className="block text-xs font-mono text-muted-foreground">
++                          {verdict.lean}
++                        </code>
++                      )}
++                    </div>
++                  )}
++                </li>
++              );
++            })}
++          </ol>
++          {report && (
++            <div className="flex items-start gap-3 rounded-md border px-3 py-2">
++              <span className="text-sm font-semibold w-14 shrink-0">End</span>
++              <p className="text-sm text-muted-foreground flex-1">
++                {report.conclusion.feedback}
++              </p>
++              <VerdictBadge verdict={report.conclusion.verdict} />
++            </div>
++          )}
++        </CardContent>
++      </Card>
++
++      {report && (
++        <details className="rounded-md border p-3">
++          <summary className="cursor-pointer text-sm font-medium">
++            Show the Lean file that was checked
++          </summary>
++          <pre className="mt-2 text-xs bg-muted rounded-md p-3 overflow-auto max-h-[60vh] font-mono">
++            {report.lean_source}
++          </pre>
++        </details>
++      )}
++
++      {status === "completed" && (
++        <Button asChild className="w-full">
++          <Link to="/">Check another solution</Link>
++        </Button>
++      )}
++    </div>
++  );
++}
+diff --git a/frontend/src/lib/api.ts b/frontend/src/lib/api.ts
+index d29bda5..76638a4 100644
+--- a/frontend/src/lib/api.ts
++++ b/frontend/src/lib/api.ts
+@@ -1,9 +1,12 @@
+ import { EVENT_TYPES } from "./types";
++import { llmConfig } from "./settings";
+ import type {
+   JobResponse,
++  LeanStatement,
+   PagesResponse,
+   ProgressEvent,
+   StepsResponse,
++  VerificationReport,
+ } from "./types";
+ 
+ const API_BASE = "/api/v1";
+@@ -146,3 +149,46 @@ export async function confirmSteps(
+   }
+   return res.json();
+ }
++
++async function postJson<T>(path: string, body: unknown): Promise<T> {
++  const res = await fetch(`${API_BASE}${path}`, {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify(body),
++  });
++  if (!res.ok) {
++    const err = await res.json().catch(() => ({ detail: res.statusText }));
++    throw new Error(err.detail || `Request failed (${res.status})`);
++  }
++  return res.json();
++}
++
++/** Start translating the locked problem into a Lean theorem. */
++export function startFormalization(jobId: string): Promise<JobResponse> {
++  return postJson(`/jobs/${jobId}/statement/formalize`, llmConfig());
++}
++
++export async function getStatement(jobId: string): Promise<LeanStatement> {
++  const res = await fetch(`${API_BASE}/jobs/${jobId}/statement`);
++  if (!res.ok) throw new Error("Failed to fetch the Lean statement");
++  return res.json();
++}
++
++/** The second gate: lock the (possibly edited) Lean statement and start verification. */
++export function confirmStatement(
++  jobId: string,
++  binders: string,
++  goal: string,
++): Promise<LeanStatement> {
++  return postJson(`/jobs/${jobId}/statement/confirm`, {
++    binders,
++    goal,
++    config: llmConfig(),
++  });
++}
++
++export async function getReport(jobId: string): Promise<VerificationReport> {
++  const res = await fetch(`${API_BASE}/jobs/${jobId}/report`);
++  if (!res.ok) throw new Error("Failed to fetch the verification report");
++  return res.json();
++}
+diff --git a/frontend/src/lib/settings.ts b/frontend/src/lib/settings.ts
+index 7fde721..a419e0f 100644
+--- a/frontend/src/lib/settings.ts
++++ b/frontend/src/lib/settings.ts
+@@ -33,3 +33,12 @@ export function saveSettings(settings: AppSettings): void {
+ export function getEffectiveModel(settings: AppSettings): string {
+   return settings.useCustomModel ? settings.customModel : settings.model;
+ }
++
++/** The model settings each LLM-backed request sends to the server. */
++export function llmConfig(): { model?: string; api_key?: string } {
++  const settings = loadSettings();
++  return {
++    model: getEffectiveModel(settings) || undefined,
++    api_key: settings.apiKey || undefined,
++  };
++}
+diff --git a/frontend/src/lib/types.ts b/frontend/src/lib/types.ts
+index e5f22b0..fec56fc 100644
+--- a/frontend/src/lib/types.ts
++++ b/frontend/src/lib/types.ts
+@@ -3,6 +3,9 @@ export type JobStatus =
+   | "processing"
+   | "awaiting_confirmation"
+   | "confirmed"
++  | "formalizing"
++  | "awaiting_statement"
++  | "verifying"
+   | "completed"
+   | "failed";
+ 
+@@ -56,6 +59,7 @@ export interface JobResponse {
+   has_tex: boolean;
+   input_mode: InputMode;
+   problem_statement: string;
++  has_report: boolean;
+ }
+ 
+ export interface Step {
+@@ -74,3 +78,30 @@ export interface StepsResponse {
+   confirmed: boolean;
+   steps: Step[];
+ }
++
++export type Verdict = "VERIFIED" | "ERROR_FOUND" | "UNDECIDED";
++
++/** The problem as a Lean theorem: `theorem problem <binders> : <goal>`. */
++export interface LeanStatement {
++  binders: string;
++  goal: string;
++  signature: string;
++  compiles: boolean;
++  errors: string[];
++  locked: boolean;
++}
++
++export interface StepVerdict {
++  number: number; // 0 for the conclusion
++  verdict: Verdict;
++  feedback: string;
++  lean: string;
++}
++
++export interface VerificationReport {
++  statement: { binders: string; goal: string };
++  steps: StepVerdict[];
++  conclusion: StepVerdict;
++  proof_verified: boolean;
++  lean_source: string;
++}
+diff --git a/frontend/src/pages/HomePage.tsx b/frontend/src/pages/HomePage.tsx
+index b9d3ca9..69e2b61 100644
+--- a/frontend/src/pages/HomePage.tsx
++++ b/frontend/src/pages/HomePage.tsx
+@@ -53,6 +53,15 @@ function StatusBadge({ status }: { status: JobStatus }) {
+           Processing
+         </Badge>
+       );
++    case "formalizing":
++    case "verifying":
++      return (
++        <Badge variant="secondary">
++          <Loader2 className="mr-1 h-3 w-3 animate-spin" />
++          Checking with Lean
++        </Badge>
++      );
++    case "awaiting_statement":
+     case "awaiting_confirmation":
+       return (
+         <Badge
+diff --git a/frontend/src/pages/JobPage.tsx b/frontend/src/pages/JobPage.tsx
+index 97ea1dc..5a27832 100644
+--- a/frontend/src/pages/JobPage.tsx
++++ b/frontend/src/pages/JobPage.tsx
+@@ -16,10 +16,11 @@ import {
+   FilterX,
+ } from "lucide-react";
+ import { useCopyToClipboard } from "@/lib/hooks";
++import { ConfirmStepsView } from "@/components/ConfirmStepsView";
+ import {
+-  ConfirmedStepsView,
+-  ConfirmStepsView,
+-} from "@/components/ConfirmStepsView";
++  VerificationView,
++  type VerificationStatus,
++} from "@/components/VerificationView";
+ import { PageImagePanel } from "@/components/PageImagePanel";
+ import { Button } from "@/components/ui/button";
+ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+@@ -566,14 +567,22 @@ type ViewStatus =
+   | "loading"
+   | "processing"
+   | "awaiting_confirmation"
+-  | "confirmed"
+-  | "completed"
++  | VerificationStatus
+   | "failed";
+ 
+-/** Statuses where the pipeline is not running, so there is nothing to stream. */
+-const SETTLED = ["awaiting_confirmation", "confirmed", "completed"] as const;
++/** Statuses past transcription: no event stream; Lean stages are polled instead. */
++const SETTLED = [
++  "awaiting_confirmation",
++  "confirmed",
++  "formalizing",
++  "awaiting_statement",
++  "verifying",
++  "completed",
++] as const;
+ const isSettled = (s: string): s is (typeof SETTLED)[number] =>
+   (SETTLED as readonly string[]).includes(s);
++const isVerificationStage = (s: string): s is VerificationStatus =>
++  isSettled(s) && s !== "awaiting_confirmation";
+ 
+ export function JobPage() {
+   const { id } = useParams<{ id: string }>();
+@@ -652,6 +661,20 @@ export function JobPage() {
+     };
+   }, [id, navigate]);
+ 
++  // While Lean works in the background, poll the job every 2 seconds.
++  useEffect(() => {
++    if (!id || (status !== "formalizing" && status !== "verifying")) return;
++    const timer = setInterval(() => {
++      getJob(id)
++        .then((j) => {
++          setJob(j);
++          if (isSettled(j.status)) setStatus(j.status);
++        })
++        .catch(() => {});
++    }, 2000);
++    return () => clearInterval(timer);
++  }, [id, status]);
++
+   if (status === "loading") {
+     return (
+       <div className="container mx-auto max-w-4xl py-8 px-4 text-center text-muted-foreground">
+@@ -678,8 +701,20 @@ export function JobPage() {
+           onConfirmed={() => setStatus("confirmed")}
+         />
+       )}
+-      {status === "confirmed" && id && <ConfirmedStepsView jobId={id} />}
+-      {status === "completed" && job && <ResultView job={job} />}
++      {isVerificationStage(status) &&
++        id &&
++        !(status === "completed" && !job?.has_report) && (
++          <VerificationView
++            jobId={id}
++            status={status}
++            errorMessage={job?.error_message ?? null}
++            onStatusChange={setStatus}
++          />
++        )}
++      {/* Older notes2latex jobs have no Lean report: show the original result view */}
++      {status === "completed" && job && !job.has_report && (
++        <ResultView job={job} />
++      )}
+       {status === "failed" && <FailedView errorMessage={errorMessage} />}
+     </div>
+   );
+diff --git a/pyproject.toml b/pyproject.toml
+index 425e11d..d244c6e 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -30,7 +30,7 @@ requires = ["hatchling"]
+ build-backend = "hatchling.build"
+ 
+ [tool.hatch.build.targets.wheel]
+-packages = ["src/agent", "src/api", "src/cli", "src/clients", "src/compiler", "src/core", "src/db", "src/document"]
++packages = ["src/agent", "src/api", "src/cli", "src/clients", "src/compiler", "src/core", "src/db", "src/document", "src/verifier"]
+ 
+ [tool.hatch.build.targets.wheel.force-include]
+ "src/app.py" = "app.py"
+diff --git a/src/api/v1/agent/models.py b/src/api/v1/agent/models.py
+index 71e6a56..a80efd8 100644
+--- a/src/api/v1/agent/models.py
++++ b/src/api/v1/agent/models.py
+@@ -38,6 +38,7 @@ class JobResponse(BaseModel):
+     has_tex: bool = False
+     input_mode: str = "photo"
+     problem_statement: str = ""
++    has_report: bool = False  # a Lean verification report exists
+ 
+ 
+ class PageLatexResponse(BaseModel):
+@@ -72,3 +73,38 @@ class StepsResponse(BaseModel):
+     total_pages: int
+     confirmed: bool
+     steps: list[StepModel]
++
++
++class LeanStatementModel(BaseModel):
++    binders: str
++    goal: str
++
++
++class StatementResponse(BaseModel):
++    binders: str
++    goal: str
++    signature: str  # the full "theorem problem … : …" line
++    compiles: bool
++    errors: list[str]
++    locked: bool
++
++
++class ConfirmStatementRequest(BaseModel):
++    binders: str
++    goal: str
++    config: ConvertRequest = ConvertRequest()
++
++
++class StepVerdictModel(BaseModel):
++    number: int
++    verdict: str  # VERIFIED | ERROR_FOUND | UNDECIDED
++    feedback: str
++    lean: str
++
++
++class ReportResponse(BaseModel):
++    statement: LeanStatementModel
++    steps: list[StepVerdictModel]
++    conclusion: StepVerdictModel
++    proof_verified: bool
++    lean_source: str
+diff --git a/src/api/v1/agent/routes.py b/src/api/v1/agent/routes.py
+index 2dd2079..28e8203 100644
+--- a/src/api/v1/agent/routes.py
++++ b/src/api/v1/agent/routes.py
+@@ -37,6 +37,7 @@ from core.config import get_settings
+ from db.engine import engine, get_session
+ from db.models import Job, JobStatus
+ from db.repository import JobRepository
++from verifier.models import REPORT_FILENAME
+ 
+ router = APIRouter(prefix="/jobs", tags=["jobs"])
+ preamble_router = APIRouter(prefix="/preamble", tags=["preamble"])
+@@ -230,6 +231,7 @@ def _build_job_response(job) -> JobResponse:
+         has_tex=job.has_tex,
+         input_mode=job.input_mode,
+         problem_statement=job.problem_statement,
++        has_report=(_get_job_dir(job.id) / "output" / REPORT_FILENAME).exists(),
+     )
+ 
+ 
+diff --git a/src/api/v1/agent/verification_routes.py b/src/api/v1/agent/verification_routes.py
+new file mode 100644
+index 0000000..12c4581
+--- /dev/null
++++ b/src/api/v1/agent/verification_routes.py
+@@ -0,0 +1,194 @@
++"""API for the Lean stages: formalize the problem, confirm it, verify the steps, read the report.
++
++Job lifecycle after the student confirms the steps:
++  confirmed → formalizing → awaiting_statement → (student confirms) → verifying → completed
++
++Lean-stage failures are recoverable: the job steps back to the last human gate, with the
++error in ``error_message``, instead of ending as ``failed``.
++"""
++
++import asyncio
++from pathlib import Path
++
++from fastapi import APIRouter, Depends, HTTPException
++from sqlmodel.ext.asyncio.session import AsyncSession
++
++from agent.config import AgentConfig
++from agent.utils.steps import CONFIRMED_STEPS_FILENAME, Step, load_steps
++from api.v1.agent.models import (
++    ConfirmStatementRequest,
++    ConvertRequest,
++    JobResponse,
++    ReportResponse,
++    StatementResponse,
++)
++from api.v1.agent.routes import _build_job_response, _get_job_dir
++from core.config import get_settings
++from core.logger import get_logger
++from db.engine import engine, get_session
++from db.models import Job, JobStatus
++from db.repository import JobRepository
++from verifier.lean_runner import LeanUnavailableError
++from verifier.models import (
++    REPORT_FILENAME,
++    STATEMENT_FILENAME,
++    FormalStatement,
++    StatementCheck,
++    load_report,
++    load_statement,
++    save_report,
++    save_statement,
++)
++from verifier.pipeline import (
++    LeanSettings,
++    formalize_problem,
++    lean_check_statement,
++    verify_solution,
++)
++
++logger = get_logger(__name__)
++router = APIRouter(prefix="/jobs", tags=["verification"])
++
++
++@router.post("/{job_id}/statement/formalize", response_model=JobResponse)
++async def start_formalization(
++    job_id: str,
++    body: ConvertRequest,
++    session: AsyncSession = Depends(get_session),
++) -> JobResponse:
++    """Start translating the locked problem text into a Lean theorem (runs in the background)."""
++    repo = JobRepository(session)
++    job = await _require(repo, job_id)
++    if job.status not in (JobStatus.CONFIRMED, JobStatus.AWAITING_STATEMENT):
++        raise HTTPException(409, f"Job is '{job.status.value}'; confirm the steps first")
++
++    problem = job.problem_statement
++    if not problem.strip():  # e.g. a job created before the problem box existed
++        raise HTTPException(400, "This job has no official problem statement to formalize")
++    await repo.set_status(job_id, JobStatus.FORMALIZING)
++    asyncio.create_task(_formalize(job_id, problem, _agent_config(body, job_id)))
++    return _build_job_response(await repo.get(job_id))
++
++
++@router.get("/{job_id}/statement", response_model=StatementResponse)
++async def get_statement(job_id: str) -> StatementResponse:
++    check = load_statement(_output_dir(job_id) / STATEMENT_FILENAME)
++    if check is None:
++        raise HTTPException(404, "No Lean statement yet")
++    return _statement_response(check)
++
++
++@router.post("/{job_id}/statement/confirm", response_model=StatementResponse)
++async def confirm_statement(
++    job_id: str,
++    body: ConfirmStatementRequest,
++    session: AsyncSession = Depends(get_session),
++) -> StatementResponse:
++    """The second human gate: lock the Lean statement, then verify the steps against it."""
++    repo = JobRepository(session)
++    job = await _require(repo, job_id)
++    if job.status != JobStatus.AWAITING_STATEMENT:
++        raise HTTPException(409, f"Job is '{job.status.value}', not awaiting a statement")
++
++    statement = FormalStatement(binders=body.binders.strip(), goal=body.goal.strip())
++    saved = load_statement(_output_dir(job_id) / STATEMENT_FILENAME)
++
++    # Lean re-checks the statement only if the student changed it (or it never compiled).
++    if not (saved and saved.compiles and saved.statement == statement):
++        try:
++            check = await lean_check_statement(statement, _lean_settings(job_id))
++        except LeanUnavailableError as exc:
++            raise HTTPException(503, str(exc)) from exc
++        save_statement(_output_dir(job_id) / STATEMENT_FILENAME, check)
++        if not check.compiles:
++            raise HTTPException(422, "Lean rejected the statement: " + check.errors[0])
++
++    locked = StatementCheck(statement, compiles=True, locked=True)
++    save_statement(_output_dir(job_id) / STATEMENT_FILENAME, locked)
++    steps = load_steps(_output_dir(job_id) / CONFIRMED_STEPS_FILENAME)
++
++    await repo.set_status(job_id, JobStatus.VERIFYING)
++    asyncio.create_task(_verify(job_id, statement, steps, _agent_config(body.config, job_id)))
++    return _statement_response(locked)
++
++
++@router.get("/{job_id}/report", response_model=ReportResponse)
++async def get_report(job_id: str) -> ReportResponse:
++    report = load_report(_output_dir(job_id) / REPORT_FILENAME)
++    if report is None:
++        raise HTTPException(404, "No verification report yet")
++    return ReportResponse.model_validate(report)
++
++
++# ---------------------------------------------------------------------------
++# Background tasks
++# ---------------------------------------------------------------------------
++
++
++async def _formalize(job_id: str, problem: str, config: AgentConfig) -> None:
++    try:
++        check = await formalize_problem(problem, config, _lean_settings(job_id))
++        save_statement(_output_dir(job_id) / STATEMENT_FILENAME, check)
++        await _set_status(job_id, JobStatus.AWAITING_STATEMENT)
++    except Exception as exc:
++        logger.exception("Formalization failed for job %s", job_id)
++        await _set_status(job_id, JobStatus.CONFIRMED, f"Translating the problem failed: {exc}")
++
++
++async def _verify(
++    job_id: str, statement: FormalStatement, steps: list[Step], config: AgentConfig
++) -> None:
++    try:
++        report = await verify_solution(statement, steps, config, _lean_settings(job_id))
++        save_report(_output_dir(job_id) / REPORT_FILENAME, report)
++        await _set_status(job_id, JobStatus.COMPLETED)
++    except Exception as exc:
++        logger.exception("Verification failed for job %s", job_id)
++        await _set_status(job_id, JobStatus.AWAITING_STATEMENT, f"Verification failed: {exc}")
++
++
++# ---------------------------------------------------------------------------
++# Helpers
++# ---------------------------------------------------------------------------
++
++
++async def _require(repo: JobRepository, job_id: str) -> Job:
++    job = await repo.get(job_id)
++    if job is None:
++        raise HTTPException(404, "Job not found")
++    return job
++
++
++async def _set_status(job_id: str, status: JobStatus, error: str | None = None) -> None:
++    async with AsyncSession(engine) as session:
++        await JobRepository(session).set_status(job_id, status, error)
++
++
++def _output_dir(job_id: str) -> Path:
++    return _get_job_dir(job_id) / "output"
++
++
++def _lean_settings(job_id: str) -> LeanSettings:
++    settings = get_settings()
++    return LeanSettings(
++        project_dir=settings.lean_project_dir,
++        timeout=settings.lean_timeout,
++        work_dir=_output_dir(job_id) / "lean",
++    )
++
++
++def _agent_config(req: ConvertRequest, job_id: str) -> AgentConfig:
++    return AgentConfig.from_settings(
++        get_settings(), model=req.model, api_key=req.api_key, output_dir=_output_dir(job_id)
++    )
++
++
++def _statement_response(check: StatementCheck) -> StatementResponse:
++    return StatementResponse(
++        binders=check.statement.binders,
++        goal=check.statement.goal,
++        signature=check.statement.signature(),
++        compiles=check.compiles,
++        errors=check.errors,
++        locked=check.locked,
++    )
+diff --git a/src/app.py b/src/app.py
+index 9c0145d..b6e5936 100644
+--- a/src/app.py
++++ b/src/app.py
+@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse
+ from fastapi.staticfiles import StaticFiles
+ 
+ from api.v1.agent.routes import preamble_router, router as agent_router
++from api.v1.agent.verification_routes import router as verification_router
+ from db.engine import init_db
+ 
+ 
+@@ -34,6 +35,7 @@ app.add_middleware(
+ 
+ app.include_router(agent_router, prefix="/api/v1")
+ app.include_router(preamble_router, prefix="/api/v1")
++app.include_router(verification_router, prefix="/api/v1")
+ 
+ # Serve frontend static files if built.
+ # Resolved relative to cwd — both local dev (`uv run notes2latex serve` from project root)
+diff --git a/src/core/config.py b/src/core/config.py
+index 1139204..2df81a1 100644
+--- a/src/core/config.py
++++ b/src/core/config.py
+@@ -3,8 +3,25 @@
+ from functools import lru_cache
+ from pathlib import Path
+ 
++from pydantic import Field, field_validator
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
++# Where to look for the Lean + Mathlib project when NOTES2LATEX_LEAN_PROJECT_DIR is not set.
++# Relative paths are resolved from the folder the server is started in.
++LEAN_PROJECT_CANDIDATES = (
++    Path("lean_verifier"),  # inside the notes2latex folder
++    Path("../lean_verifier"),  # next to it: SLean/notes2latex + SLean/lean_verifier
++    Path(r"D:\Users\Zhanna\Documents\SLean\lean_verifier"),  # this machine's layout
++)
++
++
++def find_lean_project(candidates: tuple[Path, ...] = LEAN_PROJECT_CANDIDATES) -> Path:
++    """Return the first candidate that is a Lake project, or the first one if none is."""
++    for path in candidates:
++        if (path / "lakefile.toml").is_file() or (path / "lakefile.lean").is_file():
++            return path
++    return candidates[0]  # the runner then reports clearly that no project was found
++
+ 
+ class Settings(BaseSettings):
+     model_config = SettingsConfigDict(
+@@ -33,6 +50,16 @@ class Settings(BaseSettings):
+     # Preprocessing
+     dpi: int = 300
+ 
++    # Lean verification (env: NOTES2LATEX_LEAN_PROJECT_DIR, NOTES2LATEX_LEAN_TIMEOUT)
++    # Lake project with Mathlib; found automatically unless set (see LEAN_PROJECT_CANDIDATES)
++    lean_project_dir: Path | None = Field(default=None, validate_default=True)
++    lean_timeout: int = 900  # seconds for one `lake env lean` run
++
++    @field_validator("lean_project_dir")
++    @classmethod
++    def _locate_lean_project(cls, value: Path | None) -> Path:
++        return value if value is not None else find_lean_project()
++
+ 
+ @lru_cache
+ def get_settings() -> Settings:
+diff --git a/src/db/models.py b/src/db/models.py
+index f1c3316..a12c9e0 100644
+--- a/src/db/models.py
++++ b/src/db/models.py
+@@ -11,7 +11,10 @@ class JobStatus(str, Enum):
+     PROCESSING = "processing"  # transcribing
+     AWAITING_CONFIRMATION = "awaiting_confirmation"  # paused at the human gate
+     CONFIRMED = "confirmed"  # steps frozen; ready for Lean verification
+-    COMPLETED = "completed"
++    FORMALIZING = "formalizing"  # translating the problem into a Lean theorem
++    AWAITING_STATEMENT = "awaiting_statement"  # paused: student confirms the Lean statement
++    VERIFYING = "verifying"  # Lean is checking the steps
++    COMPLETED = "completed"  # verification report ready
+     FAILED = "failed"
+ 
+ 
+diff --git a/src/db/repository.py b/src/db/repository.py
+index 256979d..aaf7b21 100644
+--- a/src/db/repository.py
++++ b/src/db/repository.py
+@@ -69,6 +69,19 @@ class JobRepository:
+         job.status = JobStatus.CONFIRMED
+         await self._session.commit()
+ 
++    async def set_status(
++        self, job_id: str, status: JobStatus, error_message: str | None = None
++    ) -> None:
++        """Move a job to *status*; *error_message* is shown to the user (None clears it)."""
++        job = await self._require_job(job_id)
++        if job is None:
++            return
++        job.status = status
++        job.error_message = error_message
++        if status == JobStatus.COMPLETED:
++            job.completed_at = datetime.now(timezone.utc)
++        await self._session.commit()
++
+     async def mark_completed(self, job_id: str, has_pdf: bool, has_tex: bool) -> None:
+         job = await self._require_job(job_id)
+         if job is None:
+diff --git a/src/verifier/__init__.py b/src/verifier/__init__.py
+new file mode 100644
+index 0000000..287628b
+--- /dev/null
++++ b/src/verifier/__init__.py
+@@ -0,0 +1 @@
++"""Lean 4 verification: formalize the problem and the student's steps, then let Lean judge them."""
+diff --git a/src/verifier/formalize.py b/src/verifier/formalize.py
+new file mode 100644
+index 0000000..fab6fd6
+--- /dev/null
++++ b/src/verifier/formalize.py
+@@ -0,0 +1,99 @@
++"""Ask the LLM to translate the problem and the confirmed steps into Lean.
++
++The LLM only *proposes* Lean. Lean decides, and the student confirms the statement, so a
++bad translation can make a step UNDECIDED but can never make a wrong step VERIFIED.
++"""
++
++import json
++from pathlib import Path
++
++from jinja2 import BaseLoader, Environment
++
++from agent.config import AgentConfig
++from agent.utils.steps import Step
++from agent.utils.text import strip_code_fences
++from clients.llm.client import acompletion
++from verifier.lean_source import UnsafeLeanError, check_fragment
++from verifier.models import FormalStatement, FormalStep, StatementCheck
++
++_PROMPTS = Path(__file__).parent / "prompts"
++_jinja = Environment(loader=BaseLoader(), keep_trailing_newline=True)
++
++
++def _prompt(name: str, **values: object) -> str:
++    template = (_PROMPTS / f"{name}.md").read_text(encoding="utf-8")
++    return _jinja.from_string(template).render(**values)
++
++
++async def formalize_statement(
++    problem: str, config: AgentConfig, previous: StatementCheck | None = None
++) -> FormalStatement:
++    data = await _ask_json(
++        config,
++        _prompt("statement", previous=previous),
++        f"<problem>\n{problem}\n</problem>",
++    )
++    return FormalStatement(binders=str(data.get("binders", "")), goal=str(data.get("goal", "")))
++
++
++async def formalize_steps(
++    statement: FormalStatement,
++    steps: list[Step],
++    config: AgentConfig,
++    feedback: list[dict] | None = None,
++) -> list[FormalStep]:
++    """Translate every step in one call, so variable names stay consistent between steps."""
++    numbered = "\n".join(f"Step {s.number}: {s.latex}" for s in steps)
++    data = await _ask_json(
++        config,
++        _prompt("steps", signature=statement.signature(), feedback=feedback),
++        f"<steps>\n{numbered}\n</steps>",
++    )
++    items = data.get("steps") or []
++    if len(items) != len(steps):
++        raise ValueError(f"Expected {len(steps)} translated steps, got {len(items)}")
++    return [_to_formal_step(step.number, item) for step, item in zip(steps, items)]
++
++
++def _to_formal_step(number: int, item: dict) -> FormalStep:
++    """Build a FormalStep, dropping anything that isn't safe to put in a Lean file."""
++    if item.get("kind") != "claim":
++        return FormalStep(number, "note", note=str(item.get("note") or "no mathematical claim"))
++    try:
++        prop = check_fragment(str(item.get("prop", "")), "Proposition")
++    except UnsafeLeanError as exc:
++        return FormalStep(number, "note", note=f"rejected translation ({exc})")
++
++    proof = _safe_or_empty(str(item.get("proof") or ""))
++    counterexample = {}
++    for name, value in (item.get("counterexample") or {}).items():
++        if not (_safe_or_empty(str(name)) and _safe_or_empty(str(value))):
++            counterexample = {}  # a partial counterexample is useless, so drop it all
++            break
++        counterexample[str(name)] = str(value)
++    return FormalStep(number, "claim", prop=prop, proof=proof, counterexample=counterexample)
++
++
++def _safe_or_empty(text: str) -> str:
++    try:
++        return check_fragment(text, "Fragment")
++    except UnsafeLeanError:
++        return ""
++
++
++async def _ask_json(config: AgentConfig, system_prompt: str, user_content: str) -> dict:
++    text = await acompletion(
++        model=config.model,
++        messages=[
++            {"role": "system", "content": system_prompt},
++            {"role": "user", "content": user_content},
++        ],
++        temperature=config.temperature,
++        max_tokens=config.max_tokens,
++        api_key=config.api_key,
++    )
++    text = strip_code_fences(text)
++    start, end = text.find("{"), text.rfind("}")
++    if start == -1 or end == -1:
++        raise ValueError("The model did not return JSON")
++    return json.loads(text[start : end + 1])
+diff --git a/src/verifier/lean_runner.py b/src/verifier/lean_runner.py
+new file mode 100644
+index 0000000..6b60e0f
+--- /dev/null
++++ b/src/verifier/lean_runner.py
+@@ -0,0 +1,132 @@
++"""Run ``lake env lean --json <file>`` in the local Lean project and collect its messages.
++
++``lake env`` puts the project's Mathlib on Lean's search path, and ``--json`` makes Lean
++print one JSON object per message, so we never parse human-readable error text.
++
++Windows notes: elan installs ``lake.exe`` in ``%USERPROFILE%\\.elan\\bin``, which a server
++started from an IDE often lacks on its PATH, so we add it ourselves. Lean prints UTF-8
++(ℝ, ∀, ≤), so we decode bytes as UTF-8 rather than the console code page.
++"""
++
++import asyncio
++import json
++import os
++import shutil
++import signal
++import subprocess
++from dataclasses import dataclass
++from pathlib import Path
++
++
++class LeanUnavailableError(RuntimeError):
++    """Lean, Lake or Mathlib is not set up, so nothing could be checked."""
++
++
++@dataclass
++class LeanMessage:
++    severity: str  # "information" | "warning" | "error"
++    line: int  # 1-based
++    text: str
++
++
++@dataclass
++class LeanRun:
++    messages: list[LeanMessage]
++    timed_out: bool
++    output: str  # raw stdout + stderr, kept for debugging
++
++
++def lean_environment() -> dict[str, str]:
++    """The current environment with elan's bin folder added to the front of PATH."""
++    env = dict(os.environ)
++    elan_home = Path(env.get("ELAN_HOME") or Path.home() / ".elan")
++    env["PATH"] = os.pathsep.join([str(elan_home / "bin"), env.get("PATH", "")])
++    return env
++
++
++async def run_lean(source: str, file_path: Path, project_dir: Path, timeout: float) -> LeanRun:
++    """Write *source* to *file_path* and check it with Lean inside *project_dir*."""
++    project_dir = project_dir.resolve()
++    if not any((project_dir / name).exists() for name in ("lakefile.toml", "lakefile.lean")):
++        raise LeanUnavailableError(
++            f"No Lake project found at {project_dir}. "
++            "Set NOTES2LATEX_LEAN_PROJECT_DIR to your lean_verifier folder."
++        )
++
++    env = lean_environment()
++    lake = shutil.which("lake", path=env["PATH"])
++    if lake is None:
++        raise LeanUnavailableError("'lake' not found. Install Lean with elan.")
++
++    file_path.parent.mkdir(parents=True, exist_ok=True)
++    file_path.write_text(source, encoding="utf-8")
++    command = [lake, "env", "lean", "--json", str(file_path.resolve())]
++
++    # A plain thread instead of asyncio subprocesses, which some Windows event loops lack.
++    stdout, stderr, returncode, timed_out = await asyncio.to_thread(
++        _run, command, project_dir, env, timeout
++    )
++    messages = parse_messages(stdout)
++    output = stdout + stderr
++
++    if not timed_out and returncode != 0 and not messages:
++        raise LeanUnavailableError(f"Lean did not run: {output.strip()[-500:]}")
++    if any(m.severity == "error" and m.line == 1 for m in messages):
++        raise LeanUnavailableError(
++            "Lean could not import Mathlib. Run `lake exe cache get` in the Lean project. "
++            + next(m.text for m in messages if m.line == 1)
++        )
++    return LeanRun(messages=messages, timed_out=timed_out, output=output)
++
++
++def parse_messages(stdout: str) -> list[LeanMessage]:
++    """Parse Lean's ``--json`` output; lines that aren't JSON messages are skipped."""
++    messages = []
++    for line in stdout.splitlines():
++        line = line.strip()
++        if not line.startswith("{"):
++            continue
++        try:
++            data = json.loads(line)
++        except json.JSONDecodeError:
++            continue
++        position = data.get("pos") or {}
++        messages.append(
++            LeanMessage(
++                severity=str(data.get("severity", "error")),
++                line=int(position.get("line", 0)),
++                text=str(data.get("data", "")),
++            )
++        )
++    return messages
++
++
++def _run(command: list[str], cwd: Path, env: dict, timeout: float) -> tuple[str, str, int, bool]:
++    """Run *command*; on timeout, kill it AND its children (lake starts lean as a child)."""
++    group = (
++        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
++        if os.name == "nt"
++        else {"start_new_session": True}
++    )
++    with subprocess.Popen(
++        command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **group
++    ) as process:
++        try:
++            out, err = process.communicate(timeout=timeout)
++            timed_out = False
++        except subprocess.TimeoutExpired:
++            _kill_tree(process)
++            out, err = process.communicate()
++            timed_out = True
++    return _decode(out), _decode(err), process.returncode, timed_out
++
++
++def _decode(data: bytes) -> str:
++    return data.decode("utf-8", errors="replace")
++
++
++def _kill_tree(process: subprocess.Popen) -> None:
++    if os.name == "nt":
++        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
++    else:
++        os.killpg(process.pid, signal.SIGKILL)
+diff --git a/src/verifier/lean_source.py b/src/verifier/lean_source.py
+new file mode 100644
+index 0000000..816a470
+--- /dev/null
++++ b/src/verifier/lean_source.py
+@@ -0,0 +1,157 @@
++"""Build the Lean 4 files we ask Lean to check.
++
++For every student claim ``k`` we write two independent theorems:
++
++* ``step_k``: the claim follows from the problem's hypotheses and the earlier claims
++  (passed in as hypotheses ``s1``, ``s2``, …). If Lean proves it, the step is VERIFIED.
++* ``step_k_refuted``: NOT for all values satisfying those hypotheses does the claim hold.
++  If Lean proves this (by checking the LLM's counterexample), the step is ERROR_FOUND.
++
++Then ``conclusion`` asks whether the official goal follows from all the claims, and
++``problem`` chains everything as ``have s1 … have s2 …`` inside the locked theorem. Each
++theorem is followed by ``#print axioms`` so we can see whether it really needed ``sorry``.
++
++Everything the LLM writes is untrusted: the student's own text reaches its prompt, and
++Lean can run code. So every fragment must pass ``check_fragment`` before it goes in a file.
++"""
++
++import re
++from dataclasses import dataclass
++
++from verifier.models import FormalStatement, FormalStep
++
++HEADER = ["import Mathlib", "", "set_option maxHeartbeats 400000", ""]
++STANDARD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
++
++# Tried after the LLM's own proof, cheapest first. Each must close the goal by itself.
++PROOF_TACTICS = ("norm_num", "simp_all", "omega", "linarith", "positivity", "nlinarith", "grind")
++# After plugging in a counterexample, these evaluate the claim to False.
++REFUTE_TACTICS = (
++    "norm_num",
++    "simp",
++    "decide",
++    "norm_num [Int.even_iff, Int.odd_iff, Nat.even_iff, Nat.odd_iff]",
++)
++
++# Anything that could start a new command, run code, or fake a proof.
++_FORBIDDEN = re.compile(
++    r"#(eval|print|check|exit|reduce|synth|guard\w*|help|find|time|where|lint|widget|html)\b"
++    r"|@\["
++    r"|\b(sorry|admit|axiom|axioms|native_decide|run_cmd|run_tac|run_elab|run_meta|unsafe"
++    r"|implemented_by|extern|import|elab|elab_rules|macro|macro_rules|syntax|notation"
++    r"|set_option|open|namespace|section|end|theorem|lemma|def|example|instance|abbrev"
++    r"|attribute|opaque|initialize|builtin_initialize|IO|dbg_trace)\b"
++)
++
++
++class UnsafeLeanError(ValueError):
++    """An LLM- or user-written fragment we refuse to put in a Lean file."""
++
++
++def check_fragment(text: str, what: str) -> str:
++    """Return *text* stripped, or raise if it is empty, multi-line or contains a command."""
++    text = text.strip()
++    if not text:
++        raise UnsafeLeanError(f"{what} is empty")
++    if "\n" in text or "\r" in text:
++        raise UnsafeLeanError(f"{what} must be a single line")
++    if match := _FORBIDDEN.search(text):
++        raise UnsafeLeanError(f"{what} contains forbidden Lean: {match.group(0)!r}")
++    return text
++
++
++def check_statement(statement: FormalStatement) -> FormalStatement:
++    """Validate a formal statement; binders may be empty (a problem with no variables)."""
++    binders = check_fragment(statement.binders, "Binders") if statement.binders.strip() else ""
++    return FormalStatement(binders=binders, goal=check_fragment(statement.goal, "Goal"))
++
++
++@dataclass
++class Declaration:
++    name: str
++    role: str  # "follows" | "refutes" | "conclusion" | "problem"
++    step: int  # step number, 0 for conclusion/problem
++    header_line: int  # 1-based line of "theorem …"; errors here mean bad formalization
++    last_line: int  # 1-based, inclusive; covers the proof and the #print axioms line
++
++
++@dataclass
++class LeanFile:
++    source: str
++    declarations: list[Declaration]
++
++
++def build_statement_check(statement: FormalStatement) -> str:
++    """A file that only asks Lean whether the statement is well-formed."""
++    return "\n".join([*HEADER, f"{statement.signature()} :=", "  by sorry", ""])
++
++
++def build_verification_file(statement: FormalStatement, steps: list[FormalStep]) -> LeanFile:
++    lines = list(HEADER)
++    declarations: list[Declaration] = []
++
++    def add(name: str, role: str, step: int, header: str, proof: list[str]) -> None:
++        start = len(lines) + 1
++        lines.append(header + " :=")  # proof starts on the next line, see header_line
++        lines.append("  by")
++        lines.extend("    " + tactic for tactic in proof)
++        lines.append(f"#print axioms {name}")
++        declarations.append(Declaration(name, role, step, start, len(lines)))
++        lines.append("")
++
++    claims = [s for s in steps if s.kind == "claim"]
++    earlier: list[str] = []  # "(s1 : P1)" for claims already seen
++    for step in claims:
++        n = step.number
++        context = _join(statement.binders, *earlier)
++        add(f"step_{n}", "follows", n, _theorem(f"step_{n}", context, step.prop), [
++            _first(step.proof, PROOF_TACTICS),
++        ])  # fmt: skip
++        add(
++            f"step_{n}_refuted",
++            "refutes",
++            n,
++            f"theorem step_{n}_refuted : ¬ {_for_all(context, step.prop)}",
++            _refutation(step),
++        )
++        earlier.append(f"(s{n} : {step.prop})")
++
++    add("conclusion", "conclusion", 0, _theorem("conclusion", _join(statement.binders, *earlier), statement.goal), [
++        _first("assumption", PROOF_TACTICS),
++    ])  # fmt: skip
++
++    chain = [
++        f"have s{s.number} : {s.prop} := by apply step_{s.number} <;> assumption" for s in claims
++    ]
++    add("problem", "problem", 0, statement.signature(), [*chain, "apply conclusion <;> assumption"])
++
++    return LeanFile(source="\n".join(lines), declarations=declarations)
++
++
++def _join(*parts: str) -> str:
++    return " ".join(p for p in parts if p)
++
++
++def _theorem(name: str, context: str, prop: str) -> str:
++    return _join(f"theorem {name}", context, ":", prop)
++
++
++def _for_all(context: str, prop: str) -> str:
++    return f"∀ {context}, {prop}" if context else f"({prop})"
++
++
++def _first(own_proof: str, tactics: tuple[str, ...]) -> str:
++    """``first | (a; done) | (b; done) …``: try each proof until one closes the goal."""
++    attempts = [t for t in (own_proof, *tactics) if t]
++    return "first " + " ".join(f"| ({t}; done)" for t in attempts)
++
++
++def _refutation(step: FormalStep) -> list[str]:
++    """Assume the claim for all values, plug in the counterexample, and derive False."""
++    tactics = ["intro h"]
++    if step.counterexample:
++        values = " ".join(f"({value})" for value in step.counterexample.values())
++        tactics.append(f"specialize h {values}")
++    tactics.append("revert h")
++    tactics.append(_first("", REFUTE_TACTICS))
++    return tactics
+diff --git a/src/verifier/models.py b/src/verifier/models.py
+new file mode 100644
+index 0000000..f98cc7c
+--- /dev/null
++++ b/src/verifier/models.py
+@@ -0,0 +1,88 @@
++"""Data passed between the verifier's stages, and how it is saved as JSON in the job folder."""
++
++import json
++from dataclasses import asdict, dataclass, field
++from enum import StrEnum
++from pathlib import Path
++
++STATEMENT_FILENAME = "lean_statement.json"
++REPORT_FILENAME = "verification_report.json"
++
++
++class Verdict(StrEnum):
++    VERIFIED = "VERIFIED"  # Lean proved the step, with no sorry and only standard axioms
++    ERROR_FOUND = "ERROR_FOUND"  # Lean checked a counterexample: the step does not follow
++    UNDECIDED = "UNDECIDED"  # neither: translation or proof search failed (not a student error)
++
++
++@dataclass(frozen=True)
++class FormalStatement:
++    """The problem as a Lean theorem: ``theorem problem <binders> : <goal>``."""
++
++    binders: str  # e.g. "(a b : ℝ) (ha : 0 < a) (hb : 0 < b)"; empty if no variables
++    goal: str  # e.g. "a ^ 2 + b ^ 2 ≥ 2 * a * b"
++
++    def signature(self) -> str:
++        return " ".join(part for part in ("theorem problem", self.binders, ":", self.goal) if part)
++
++
++@dataclass
++class StatementCheck:
++    """A formal statement plus what Lean said about it."""
++
++    statement: FormalStatement
++    compiles: bool
++    errors: list[str] = field(default_factory=list)
++    locked: bool = False  # True once the student has confirmed it
++
++
++@dataclass
++class FormalStep:
++    """One student step translated into Lean by the LLM."""
++
++    number: int
++    kind: str  # "claim" (something Lean can check) or "note" (heading, case label…)
++    prop: str = ""  # Lean proposition, for claims
++    proof: str = ""  # the LLM's tactic attempt; may be empty
++    counterexample: dict[str, str] = field(default_factory=dict)  # variable -> value
++    note: str = ""  # why a step is a note, or why it was rejected
++
++
++@dataclass
++class StepReport:
++    number: int  # step number, or 0 for the conclusion
++    verdict: Verdict
++    feedback: str
++    lean: str = ""  # the Lean proposition that was checked
++
++
++@dataclass
++class Report:
++    statement: FormalStatement
++    steps: list[StepReport]
++    conclusion: StepReport  # do the steps reach the official statement?
++    proof_verified: bool  # the whole theorem compiled with no sorry
++    lean_source: str  # the exact file Lean checked, for transparency
++
++
++def save_statement(path: Path, check: StatementCheck) -> None:
++    path.write_text(json.dumps(asdict(check), indent=2, ensure_ascii=False), encoding="utf-8")
++
++
++def load_statement(path: Path) -> StatementCheck | None:
++    if not path.exists():
++        return None
++    data = json.loads(path.read_text(encoding="utf-8"))
++    data["statement"] = FormalStatement(**data["statement"])
++    return StatementCheck(**data)
++
++
++def save_report(path: Path, report: Report) -> None:
++    path.write_text(json.dumps(asdict(report), indent=2, ensure_ascii=False), encoding="utf-8")
++
++
++def load_report(path: Path) -> dict | None:
++    """Load a saved report as plain JSON data (the API returns it as-is)."""
++    if not path.exists():
++        return None
++    return json.loads(path.read_text(encoding="utf-8"))
+diff --git a/src/verifier/pipeline.py b/src/verifier/pipeline.py
+new file mode 100644
+index 0000000..c802a9d
+--- /dev/null
++++ b/src/verifier/pipeline.py
+@@ -0,0 +1,93 @@
++"""The two Lean stages, wired together.
++
++1. ``formalize_problem``: LLM proposes the theorem statement; Lean checks it is well-formed;
++   on errors the LLM gets Lean's messages and tries again. The student confirms the result.
++2. ``verify_solution``: LLM translates each confirmed step; one Lean run checks them all;
++   steps whose *statement* Lean rejected get one retranslation; then we write the report.
++"""
++
++from dataclasses import dataclass
++from pathlib import Path
++
++from agent.config import AgentConfig
++from agent.utils.steps import Step
++from verifier.formalize import formalize_statement, formalize_steps
++from verifier.lean_runner import run_lean
++from verifier.lean_source import (
++    UnsafeLeanError,
++    build_statement_check,
++    build_verification_file,
++    check_statement,
++)
++from verifier.models import FormalStatement, Report, StatementCheck
++from verifier.verdicts import judge_conclusion, judge_step, read_outcomes
++
++STATEMENT_ATTEMPTS = 3
++STEP_ATTEMPTS = 2
++
++
++@dataclass
++class LeanSettings:
++    project_dir: Path  # the Lake project with Mathlib, e.g. SLean\lean_verifier
++    timeout: float  # seconds for one Lean run
++    work_dir: Path  # where this job's .lean files are written
++
++
++async def lean_check_statement(statement: FormalStatement, lean: LeanSettings) -> StatementCheck:
++    """Ask Lean whether *statement* is a well-formed theorem (its proof is just ``sorry``)."""
++    try:
++        statement = check_statement(statement)
++    except UnsafeLeanError as exc:
++        return StatementCheck(statement, compiles=False, errors=[str(exc)])
++
++    run = await run_lean(
++        build_statement_check(statement),
++        lean.work_dir / "statement.lean",
++        lean.project_dir,
++        lean.timeout,
++    )
++    errors = [m.text for m in run.messages if m.severity == "error"]
++    if run.timed_out:
++        errors.append("Lean timed out while checking the statement.")
++    return StatementCheck(statement, compiles=not errors, errors=errors)
++
++
++async def formalize_problem(
++    problem: str, config: AgentConfig, lean: LeanSettings
++) -> StatementCheck:
++    check: StatementCheck | None = None
++    for _ in range(STATEMENT_ATTEMPTS):
++        statement = await formalize_statement(problem, config, previous=check)
++        check = await lean_check_statement(statement, lean)
++        if check.compiles:
++            break
++    return check  # possibly still failing: the student can edit it on the next screen
++
++
++async def verify_solution(
++    statement: FormalStatement, steps: list[Step], config: AgentConfig, lean: LeanSettings
++) -> Report:
++    feedback = None
++    for attempt in range(STEP_ATTEMPTS):
++        formal_steps = await formalize_steps(statement, steps, config, feedback)
++        lean_file = build_verification_file(statement, formal_steps)
++        run = await run_lean(
++            lean_file.source, lean.work_dir / "verify.lean", lean.project_dir, lean.timeout
++        )
++        outcomes = read_outcomes(lean_file, run)
++
++        feedback = [
++            {"number": s.number, "prop": s.prop, "error": outcome.header_error}
++            for s in formal_steps
++            if (outcome := outcomes.get(f"step_{s.number}")) and outcome.header_error
++        ]
++        if not feedback or attempt == STEP_ATTEMPTS - 1:
++            break
++
++    return Report(
++        statement=statement,
++        steps=[judge_step(s, outcomes, run.timed_out) for s in formal_steps],
++        conclusion=judge_conclusion(outcomes),
++        proof_verified=outcomes["problem"].proved,
++        lean_source=lean_file.source,
++    )
+diff --git a/src/verifier/prompts/statement.md b/src/verifier/prompts/statement.md
+new file mode 100644
+index 0000000..7899c8e
+--- /dev/null
++++ b/src/verifier/prompts/statement.md
+@@ -0,0 +1,29 @@
++You translate an olympiad problem (algebra or elementary number theory) into the statement of a Lean 4 theorem using Mathlib. A student's solution will later be checked against this theorem, so it must say **exactly** what the problem says: the same variables, the same hypotheses and the same conclusion. Nothing weaker, nothing stronger and no extra assumptions.
++
++## Output
++
++Return only a JSON object, with no markdown fences:
++
++{"binders": "(a b : ℝ) (ha : 0 < a) (hb : 0 < b)", "goal": "a ^ 2 + b ^ 2 ≥ 2 * a * b"}
++
++The theorem will be `theorem problem <binders> : <goal>`.
++
++## Rules
++
++- **Types:** "integer" → `ℤ`, "natural number" or "non-negative integer" → `ℕ`, "real" → `ℝ`, "rational" → `ℚ`. Encode "positive integer" as `(n : ℕ) (hn : 0 < n)` or `(n : ℤ) (hn : 0 < n)`, whichever is closer to the problem.
++- **Binders:** list all variables first, then all hypotheses, each in round brackets `( )`. No `{ }` or `[ ]` binders. Give hypotheses short names such as `h1` or `ha`. Never use the names `s1`, `s2`, … because they are reserved for the solution's steps.
++- **Mathlib vocabulary:** `Even n`, `Odd n`, `Nat.Prime p`, `a ∣ b`, `a % m = r`, `Int.gcd a b`, `|x|`, `Real.sqrt x`, `∑ i ∈ Finset.range n, f i`.
++- **Single line:** `binders` and `goal` must each be one line, with no comments and no `sorry`.
++- If the problem asks to "find" or "determine" something, state the property that the answer must satisfy as faithfully as you can.
++
++{% if previous %}
++## Your previous attempt failed
++
++binders: {{ previous.statement.binders }}
++goal: {{ previous.statement.goal }}
++
++Lean reported:
++{{ previous.errors | join("\n") }}
++
++Fix the Lean so that it is well-typed. Do not change the meaning.
++{% endif %}
+diff --git a/src/verifier/prompts/steps.md b/src/verifier/prompts/steps.md
+new file mode 100644
+index 0000000..a08f19a
+--- /dev/null
++++ b/src/verifier/prompts/steps.md
+@@ -0,0 +1,37 @@
++You translate each step of a student's olympiad solution into a Lean 4 (Mathlib) proposition, so that Lean can check whether each step follows from the problem's hypotheses and the steps before it.
++
++The problem is this locked theorem:
++
++    {{ signature }}
++
++Inside the proof, the student's claims become `have s<number> : <prop>`, numbered by step. For example, step 3's claim is `s3`.
++
++## Faithfulness (most important)
++
++Translate exactly what the student claims, **including mistakes**. If the student writes `n(n+1)` is odd, the prop is `Odd (n * (n + 1))`. Never fix, strengthen, weaken or complete a claim. Lean, not you, decides whether it is right.
++
++## For each step, return
++
++- `"kind"`: `"claim"` if the step asserts something mathematical. Use `"note"` if there is nothing to check: a heading, a case label such as "Case 1: n is odd", a restatement of the problem, or "we will show…".
++- `"prop"` (claims only): one line of Lean, in terms of the theorem's variables.
++  - Inside a case, put the case assumption into the claim: `Odd n → Even (n ^ 2 + n)`.
++  - If the student introduces a new variable, quantify it: "write n = 2k" becomes `∃ k : ℤ, n = 2 * k`.
++- `"proof"`: a short one-line tactic proof of the prop that uses the hypotheses and earlier claims `s1`, `s2`, …, separated by `;` if needed. Examples: `nlinarith [sq_nonneg (a - b), s1]`, `ring`, `omega`, `exact Int.even_mul_succ_self n`. Use `""` if you have none.
++- `"counterexample"`: if you think the claim does NOT follow, give values for **all** the theorem's variables, in the order they are declared, such that every hypothesis and every earlier claim holds but this claim fails. Example: `{"n": "0"}`. Otherwise use `null`.
++- `"note"` (notes only): a few words saying why there is nothing to check.
++
++Never use `sorry`, comments, commands or line breaks.
++
++## Output
++
++Return only a JSON object, with no markdown fences, and exactly one entry per step in the same order:
++
++{"steps": [{"kind": "claim", "prop": "n ^ 2 + n = n * (n + 1)", "proof": "ring", "counterexample": null}, {"kind": "note", "note": "heading"}]}
++
++{% if feedback %}
++## Lean rejected some of your previous translations
++
++{% for item in feedback %}- Step {{ item.number }} `{{ item.prop }}`: {{ item.error }}
++{% endfor %}
++Fix their Lean so that they are well-typed, without changing what the student claims. Return all the steps again.
++{% endif %}
+diff --git a/src/verifier/verdicts.py b/src/verifier/verdicts.py
+new file mode 100644
+index 0000000..d333c4b
+--- /dev/null
++++ b/src/verifier/verdicts.py
+@@ -0,0 +1,104 @@
++"""Turn Lean's messages into one verdict per step.
++
++The rule for "Lean proved X" is strict and the same everywhere: no error inside X's lines,
++and ``#print axioms X`` lists only Lean's three standard axioms (a failed or ``sorry``
++proof shows up as ``sorryAx``). Anything we can't read counts as not proved, so a parsing
++problem can only ever produce UNDECIDED, never a false VERIFIED.
++"""
++
++import re
++from dataclasses import dataclass
++
++from verifier.lean_runner import LeanMessage, LeanRun
++from verifier.lean_source import STANDARD_AXIOMS, Declaration, LeanFile
++from verifier.models import FormalStep, StepReport, Verdict
++
++_DEPENDS_RE = re.compile(r"'([^']+)' depends on axioms: \[([^\]]*)\]")
++_NO_AXIOMS_RE = re.compile(r"'([^']+)' does not depend on any axioms")
++
++
++@dataclass
++class Outcome:
++    proved: bool
++    header_error: str | None  # Lean rejected the statement itself (bad translation)
++    first_error: str | None
++
++
++def read_outcomes(lean_file: LeanFile, run: LeanRun) -> dict[str, Outcome]:
++    """What happened to each declaration in *lean_file*."""
++    axioms = _axioms_by_name(run.messages)
++    outcomes = {}
++    for d in lean_file.declarations:
++        errors = [m for m in run.messages if m.severity == "error" and _inside(m, d)]
++        header = next((m.text for m in errors if m.line == d.header_line), None)
++        used = axioms.get(d.name)
++        outcomes[d.name] = Outcome(
++            proved=not errors and used is not None and used <= STANDARD_AXIOMS,
++            header_error=header,
++            first_error=errors[0].text if errors else None,
++        )
++    return outcomes
++
++
++def judge_step(step: FormalStep, outcomes: dict[str, Outcome], timed_out: bool) -> StepReport:
++    if step.kind != "claim":
++        return StepReport(step.number, Verdict.UNDECIDED, f"Nothing to check: {step.note}")
++
++    follows = outcomes.get(f"step_{step.number}")
++    refuted = outcomes.get(f"step_{step.number}_refuted")
++    earlier = "the problem's hypotheses and the earlier steps"
++
++    if follows and follows.header_error:
++        return StepReport(
++            step.number,
++            Verdict.UNDECIDED,
++            f"Could not translate this step into Lean: {_first_line(follows.header_error)}",
++            step.prop,
++        )
++    if follows and follows.proved:
++        return StepReport(
++            step.number, Verdict.VERIFIED, f"Lean proved this from {earlier}.", step.prop
++        )
++    if refuted and refuted.proved:
++        values = ", ".join(f"{name} = {value}" for name, value in step.counterexample.items())
++        where = f" Counterexample: {values}." if values else ""
++        return StepReport(
++            step.number,
++            Verdict.ERROR_FOUND,
++            f"This does not follow from {earlier}.{where}",
++            step.prop,
++        )
++    reason = (
++        "Lean ran out of time before deciding this step."
++        if timed_out and follows is not None and follows.first_error is None
++        else "Lean found neither a proof nor a counterexample."
++    )
++    return StepReport(step.number, Verdict.UNDECIDED, reason, step.prop)
++
++
++def judge_conclusion(outcomes: dict[str, Outcome]) -> StepReport:
++    conclusion = outcomes.get("conclusion")
++    if conclusion and conclusion.proved:
++        return StepReport(0, Verdict.VERIFIED, "Your steps reach the official statement.")
++    return StepReport(
++        0, Verdict.UNDECIDED, "Lean could not derive the official statement from your steps."
++    )
++
++
++def _inside(message: LeanMessage, d: Declaration) -> bool:
++    return d.header_line <= message.line <= d.last_line
++
++
++def _axioms_by_name(messages: list[LeanMessage]) -> dict[str, set[str]]:
++    """Read the ``#print axioms`` output: declaration name -> axioms it uses."""
++    found: dict[str, set[str]] = {}
++    for m in messages:
++        if match := _DEPENDS_RE.search(m.text):
++            found[match.group(1)] = {a.strip() for a in match.group(2).split(",") if a.strip()}
++        elif match := _NO_AXIOMS_RE.search(m.text):
++            found[match.group(1)] = set()
++    return found
++
++
++def _first_line(text: str) -> str:
++    return text.strip().splitlines()[0] if text.strip() else "unknown error"
+diff --git a/tests/api/test_verification_api.py b/tests/api/test_verification_api.py
+new file mode 100644
+index 0000000..51f0031
+--- /dev/null
++++ b/tests/api/test_verification_api.py
+@@ -0,0 +1,119 @@
++"""HTTP flow of the Lean stages: formalize → confirm statement → verify → report."""
++
++import asyncio
++import json
++from unittest.mock import AsyncMock, patch
++
++import httpx
++import pytest
++
++from compiler.compiler import CompilerResult
++
++OK = CompilerResult(success=True, pdf_path=None, errors=[], log_output="")
++TRANSCRIBED = "% STEP\n\\( n^2 + n = n(n+1) \\)\n% STEP\n\\( n(n+1) \\) is odd"
++STATEMENT = {"binders": "(n : ℤ)", "goal": "Even (n ^ 2 + n)"}
++STEPS = {
++    "steps": [
++        {"kind": "claim", "prop": "n ^ 2 + n = n * (n + 1)", "proof": "ring"},
++        {"kind": "claim", "prop": "Odd (n * (n + 1))", "counterexample": {"n": "0"}},
++    ]
++}
++
++
++@pytest.fixture
++async def client(tmp_path, monkeypatch, fake_lean):
++    monkeypatch.chdir(tmp_path)
++    monkeypatch.setenv("NOTES2LATEX_LEAN_PROJECT_DIR", str(fake_lean))
++    monkeypatch.setenv("FAKE_LEAN_PROVED", "step_1,step_2_refuted")
++    from app import app
++    from core.config import get_settings
++    from db.engine import engine, init_db
++
++    get_settings.cache_clear()
++    await init_db()
++    async with httpx.AsyncClient(
++        transport=httpx.ASGITransport(app=app), base_url="http://test"
++    ) as c:
++        yield c
++    await engine.dispose()
++    get_settings.cache_clear()
++
++
++async def _wait(client, job_id: str, status: str) -> dict:
++    for _ in range(200):
++        job = (await client.get(f"/api/v1/jobs/{job_id}")).json()
++        if job["status"] == status:
++            return job
++        await asyncio.sleep(0.05)
++    raise AssertionError(f"never reached {status}: {job}")
++
++
++async def test_lean_flow(client):
++    llm = AsyncMock(side_effect=[json.dumps(STATEMENT), json.dumps(STEPS)])
++    with (
++        patch("agent.graph.transcribe_text", new_callable=AsyncMock, return_value=TRANSCRIBED),
++        patch("agent.graph.compile_latex", return_value=OK),
++        patch("verifier.formalize.acompletion", llm),
++    ):
++        form = {"problem_statement": "Prove n^2 + n is even.", "typed_solution": "..."}
++        job_id = (await client.post("/api/v1/jobs", data=form)).json()["job_id"]
++        await _wait(client, job_id, "awaiting_confirmation")
++        steps = (await client.get(f"/api/v1/jobs/{job_id}/steps")).json()["steps"]
++        await client.post(f"/api/v1/jobs/{job_id}/confirm", json={"steps": steps})
++
++        # 1. Formalize the problem; the student sees the Lean statement.
++        started = await client.post(f"/api/v1/jobs/{job_id}/statement/formalize", json={})
++        assert started.json()["status"] == "formalizing"
++        await _wait(client, job_id, "awaiting_statement")
++        statement = (await client.get(f"/api/v1/jobs/{job_id}/statement")).json()
++        assert statement["compiles"] and not statement["locked"]
++        assert statement["signature"] == "theorem problem (n : ℤ) : Even (n ^ 2 + n)"
++
++        # 2. Confirm it unchanged: it is locked and verification starts.
++        locked = await client.post(f"/api/v1/jobs/{job_id}/statement/confirm", json=STATEMENT)
++        assert locked.json()["locked"] is True
++        job = await _wait(client, job_id, "completed")
++
++    assert job["has_report"] is True
++    report = (await client.get(f"/api/v1/jobs/{job_id}/report")).json()
++    assert [s["verdict"] for s in report["steps"]] == ["VERIFIED", "ERROR_FOUND"]
++    assert report["proof_verified"] is False
++
++
++async def test_unsafe_statement_edit_is_rejected(client):
++    with (
++        patch("agent.graph.transcribe_text", new_callable=AsyncMock, return_value=TRANSCRIBED),
++        patch("agent.graph.compile_latex", return_value=OK),
++        patch("verifier.formalize.acompletion", AsyncMock(return_value=json.dumps(STATEMENT))),
++    ):
++        form = {"problem_statement": "Prove n^2 + n is even.", "typed_solution": "..."}
++        job_id = (await client.post("/api/v1/jobs", data=form)).json()["job_id"]
++        await _wait(client, job_id, "awaiting_confirmation")
++        steps = (await client.get(f"/api/v1/jobs/{job_id}/steps")).json()["steps"]
++        await client.post(f"/api/v1/jobs/{job_id}/confirm", json={"steps": steps})
++        await client.post(f"/api/v1/jobs/{job_id}/statement/formalize", json={})
++        await _wait(client, job_id, "awaiting_statement")
++
++    edited = {"binders": "(n : ℤ)", "goal": "True := by\n#eval 1"}
++    response = await client.post(f"/api/v1/jobs/{job_id}/statement/confirm", json=edited)
++    assert response.status_code == 422
++    assert (await client.get(f"/api/v1/jobs/{job_id}")).json()["status"] == "awaiting_statement"
++
++
++async def test_older_job_without_problem_text_is_refused(client):
++    """A job confirmed before the problem box existed can't be formalized, and says why."""
++    from db.engine import engine
++    from db.models import JobStatus
++    from db.repository import JobRepository
++    from sqlmodel.ext.asyncio.session import AsyncSession
++
++    async with AsyncSession(engine) as session:
++        repo = JobRepository(session)
++        await repo.create("oldjob000001", "demo", ["page.png"])  # pre-Step-1 defaults
++        await repo.set_status("oldjob000001", JobStatus.CONFIRMED)
++
++    response = await client.post("/api/v1/jobs/oldjob000001/statement/formalize", json={})
++    assert response.status_code == 400
++    assert "no official problem statement" in response.json()["detail"]
++    job = (await client.get("/api/v1/jobs/oldjob000001")).json()
++    assert job["status"] == "confirmed" and job["has_report"] is False
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..ab266ea
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,60 @@
++"""Shared fixtures. ``fake_lean`` stands in for a real Lean + Mathlib install."""
++
++import os
++import stat
++import sys
++import textwrap
++from pathlib import Path
++
++import pytest
++
++# A stand-in for `lake env lean --json FILE`. It reads FILE and, for every
++# `#print axioms NAME`, prints the message real Lean would print:
++#   - NAME listed in FAKE_LEAN_PROVED  -> only the standard axioms (proof succeeded)
++#   - otherwise                        -> sorryAx (proof failed, Lean used sorry)
++# A theorem whose header contains a word from FAKE_LEAN_BAD gets an error on its header
++# line, like a statement Lean can't elaborate. FAKE_LEAN_NO_MATHLIB fails the import, and
++# FAKE_LEAN_SLEEP makes it hang.
++FAKE_LAKE = textwrap.dedent(
++    """\
++    #!{python}
++    import json, os, re, sys, time
++    time.sleep(float(os.environ.get("FAKE_LEAN_SLEEP", "0")))
++    path = sys.argv[-1]
++    if os.environ.get("FAKE_LEAN_NO_MATHLIB"):
++        print(json.dumps({{"severity": "error", "pos": {{"line": 1, "column": 0}},
++                          "data": "unknown module prefix 'Mathlib'"}}))
++        sys.exit(1)
++    proved = set(filter(None, os.environ.get("FAKE_LEAN_PROVED", "").split(",")))
++    bad = [w for w in os.environ.get("FAKE_LEAN_BAD", "").split(",") if w]
++    def emit(severity, line, data):
++        print(json.dumps({{"severity": severity, "pos": {{"line": line, "column": 0}},
++                          "fileName": path, "data": data}}, ensure_ascii=False))
++    lines = open(path, encoding="utf-8").read().splitlines()
++    for number, text in enumerate(lines, start=1):
++        if text.startswith("theorem") and any(w in text for w in bad):
++            emit("error", number, "type mismatch (fake)")
++        match = re.match(r"#print axioms (\\S+)", text)
++        if match:
++            name = match.group(1)
++            axioms = "propext, Classical.choice, Quot.sound" if name in proved else "propext, sorryAx"
++            emit("information", number, f"'{{name}}' depends on axioms: [{{axioms}}]")
++    """
++)
++
++
++@pytest.fixture
++def fake_lean(tmp_path, monkeypatch) -> Path:
++    """Install a fake `lake` under a fake ELAN_HOME and return a Lake project folder."""
++    elan_bin = tmp_path / "elan" / "bin"
++    elan_bin.mkdir(parents=True)
++    lake = elan_bin / "lake"
++    lake.write_text(FAKE_LAKE.format(python=sys.executable), encoding="utf-8")
++    lake.chmod(lake.stat().st_mode | stat.S_IEXEC)
++    monkeypatch.setenv("ELAN_HOME", str(tmp_path / "elan"))
++    monkeypatch.setenv("PATH", os.environ.get("PATH", ""))
++
++    project = tmp_path / "lean_verifier"
++    project.mkdir()
++    (project / "lakefile.toml").write_text('name = "lean_verifier"\n', encoding="utf-8")
++    return project
+diff --git a/tests/verifier/__init__.py b/tests/verifier/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/verifier/test_verifier.py b/tests/verifier/test_verifier.py
+new file mode 100644
+index 0000000..9248754
+--- /dev/null
++++ b/tests/verifier/test_verifier.py
+@@ -0,0 +1,220 @@
++"""Tests for the Lean verifier: safety checks, file building, the runner and the verdicts."""
++
++import json
++import time
++from unittest.mock import AsyncMock, patch
++
++import pytest
++
++from agent.config import AgentConfig
++from agent.utils.steps import Step
++from verifier.lean_runner import LeanMessage, LeanRun, LeanUnavailableError, run_lean
++from verifier.lean_source import UnsafeLeanError, build_verification_file, check_fragment
++from verifier.models import FormalStatement, FormalStep, Verdict
++from verifier.pipeline import LeanSettings, formalize_problem, verify_solution
++from verifier.verdicts import judge_conclusion, judge_step, read_outcomes
++
++STATEMENT = FormalStatement("(n : ℤ)", "Even (n ^ 2 + n)")
++STEPS = [
++    FormalStep(1, "claim", "n ^ 2 + n = n * (n + 1)", "ring"),
++    FormalStep(2, "claim", "Odd (n * (n + 1))", "", {"n": "0"}),
++    FormalStep(3, "note", note="heading"),
++]
++
++
++class TestSafety:
++    def test_ordinary_lean_is_accepted(self):
++        assert check_fragment(" nlinarith [sq_nonneg (a - b), s1] ", "x") == (
++            "nlinarith [sq_nonneg (a - b), s1]"
++        )
++        assert check_fragment("∀ k : ℤ, Odd n → Even (n ^ 2 + n)", "x")
++
++    @pytest.mark.parametrize(
++        "fragment",
++        [
++            "by norm_num\n#eval IO.println 1",  # new line starts a command
++            '#eval (IO.Process.run {cmd := "calc"})',  # runs code
++            "run_tac Lean.Elab.Tactic.evalTactic default",  # runs meta code
++            "sorry",  # fakes a proof
++            "norm_num theorem cheat : False := sorry",  # sneaks in a declaration
++            "native_decide",
++            "",
++        ],
++    )
++    def test_dangerous_lean_is_rejected(self, fragment):
++        with pytest.raises(UnsafeLeanError):
++            check_fragment(fragment, "x")
++
++
++class TestVerdicts:
++    def _run(self, proved: set[str], extra: list[LeanMessage] = ()) -> tuple:
++        lean_file = build_verification_file(STATEMENT, STEPS)
++        messages = list(extra)
++        for d in lean_file.declarations:
++            axioms = "propext, Quot.sound" if d.name in proved else "propext, sorryAx"
++            messages.append(
++                LeanMessage("information", d.last_line, f"'{d.name}' depends on axioms: [{axioms}]")
++            )
++        outcomes = read_outcomes(lean_file, LeanRun(messages, timed_out=False, output=""))
++        return lean_file, outcomes
++
++    def test_three_verdicts(self):
++        _, outcomes = self._run({"step_1", "step_2_refuted"})
++        verdicts = [judge_step(s, outcomes, timed_out=False) for s in STEPS]
++        assert [v.verdict for v in verdicts] == [
++            Verdict.VERIFIED,
++            Verdict.ERROR_FOUND,
++            Verdict.UNDECIDED,
++        ]
++        assert "n = 0" in verdicts[1].feedback
++        assert "heading" in verdicts[2].feedback
++
++    def test_sorry_or_missing_axiom_info_is_never_verified(self):
++        _, outcomes = self._run(set())
++        assert judge_step(STEPS[0], outcomes, False).verdict == Verdict.UNDECIDED
++        # No "#print axioms" output at all (e.g. an unexpected Lean format): still undecided.
++        empty = read_outcomes(build_verification_file(STATEMENT, STEPS), LeanRun([], False, ""))
++        assert judge_step(STEPS[0], empty, False).verdict == Verdict.UNDECIDED
++        assert judge_conclusion(empty).verdict == Verdict.UNDECIDED
++
++    def test_error_inside_proof_blocks_verified(self):
++        lean_file = build_verification_file(STATEMENT, STEPS)
++        step_1 = lean_file.declarations[0]
++        error = LeanMessage("error", step_1.header_line + 2, "linarith failed")
++        _, outcomes = self._run({"step_1"}, [error])
++        assert judge_step(STEPS[0], outcomes, False).verdict == Verdict.UNDECIDED
++
++    def test_bad_translation_is_reported_as_undecided(self):
++        lean_file = build_verification_file(STATEMENT, STEPS)
++        error = LeanMessage("error", lean_file.declarations[0].header_line, "unknown identifier")
++        _, outcomes = self._run({"step_1"}, [error])
++        report = judge_step(STEPS[0], outcomes, False)
++        assert report.verdict == Verdict.UNDECIDED
++        assert "translate" in report.feedback
++
++
++class TestRunner:
++    async def test_reads_json_messages_from_lake(self, fake_lean, tmp_path, monkeypatch):
++        monkeypatch.setenv("FAKE_LEAN_PROVED", "step_1")
++        source = build_verification_file(STATEMENT, STEPS).source
++        run = await run_lean(source, tmp_path / "out" / "verify.lean", fake_lean, timeout=30)
++        assert not run.timed_out
++        assert any("'step_1' depends on axioms" in m.text for m in run.messages)
++        assert "ℤ" in (tmp_path / "out" / "verify.lean").read_text(encoding="utf-8")
++
++    async def test_missing_project_is_a_setup_error(self, fake_lean, tmp_path):
++        with pytest.raises(LeanUnavailableError, match="No Lake project"):
++            await run_lean("", tmp_path / "x.lean", tmp_path / "nowhere", timeout=5)
++
++    async def test_import_failure_is_a_setup_error(self, fake_lean, tmp_path, monkeypatch):
++        monkeypatch.setenv("FAKE_LEAN_NO_MATHLIB", "1")
++        with pytest.raises(LeanUnavailableError, match="lake exe cache get"):
++            await run_lean("import Mathlib\n", tmp_path / "x.lean", fake_lean, timeout=30)
++
++    async def test_timeout_kills_lean(self, fake_lean, tmp_path, monkeypatch):
++        monkeypatch.setenv("FAKE_LEAN_SLEEP", "30")
++        start = time.monotonic()
++        run = await run_lean("", tmp_path / "x.lean", fake_lean, timeout=1)
++        assert run.timed_out
++        assert time.monotonic() - start < 10
++
++
++def _llm(*replies: dict) -> AsyncMock:
++    return AsyncMock(side_effect=[json.dumps(r) for r in replies])
++
++
++class TestPipeline:
++    async def test_statement_is_retried_with_lean_errors(self, fake_lean, tmp_path, monkeypatch):
++        monkeypatch.setenv("FAKE_LEAN_BAD", "BAD")
++        lean = LeanSettings(fake_lean, 30, tmp_path / "lean")
++        llm = _llm(
++            {"binders": "(n : ℤ)", "goal": "BAD n"},
++            {"binders": "(n : ℤ)", "goal": "Even (n ^ 2 + n)"},
++        )
++        with patch("verifier.formalize.acompletion", llm):
++            check = await formalize_problem("Prove n^2+n is even.", AgentConfig(), lean)
++        assert check.compiles and check.statement.goal == "Even (n ^ 2 + n)"
++        assert "type mismatch" in llm.call_args_list[1].kwargs["messages"][0]["content"]
++
++    async def test_verify_solution_end_to_end(self, fake_lean, tmp_path, monkeypatch):
++        monkeypatch.setenv("FAKE_LEAN_PROVED", "step_1,step_2_refuted")
++        lean = LeanSettings(fake_lean, 30, tmp_path / "lean")
++        steps = [
++            Step(1, 1, r"\( n^2 + n = n(n+1) \)"),
++            Step(2, 1, r"\( n(n+1) \) is odd"),
++            Step(3, 1, r"so \( n^2+n \) is even"),
++        ]
++        llm = _llm(
++            {
++                "steps": [
++                    {"kind": "claim", "prop": "n ^ 2 + n = n * (n + 1)", "proof": "ring"},
++                    {"kind": "claim", "prop": "Odd (n * (n + 1))", "counterexample": {"n": "0"}},
++                    {"kind": "claim", "prop": "Even (n ^ 2 + n)", "proof": "#eval 1"},
++                ]
++            }
++        )
++        with patch("verifier.formalize.acompletion", llm):
++            report = await verify_solution(STATEMENT, steps, AgentConfig(), lean)
++
++        assert [s.verdict for s in report.steps] == [
++            Verdict.VERIFIED,
++            Verdict.ERROR_FOUND,
++            Verdict.UNDECIDED,
++        ]
++        assert not report.proof_verified
++        assert "#eval" not in report.lean_source  # the unsafe proof attempt was dropped
++        assert "have s2 : Odd (n * (n + 1))" in report.lean_source
++
++    async def test_rejected_translation_gets_one_retry(self, fake_lean, tmp_path, monkeypatch):
++        monkeypatch.setenv("FAKE_LEAN_BAD", "BAD")
++        monkeypatch.setenv("FAKE_LEAN_PROVED", "step_1")
++        lean = LeanSettings(fake_lean, 30, tmp_path / "lean")
++        llm = _llm(
++            {"steps": [{"kind": "claim", "prop": "BAD n"}]},
++            {"steps": [{"kind": "claim", "prop": "Even (n ^ 2 + n)"}]},
++        )
++        with patch("verifier.formalize.acompletion", llm):
++            report = await verify_solution(STATEMENT, [Step(1, 1, "x")], AgentConfig(), lean)
++        assert report.steps[0].verdict == Verdict.VERIFIED
++        assert "BAD n" in llm.call_args_list[1].kwargs["messages"][0]["content"]
++
++
++class TestLeanProjectLocation:
++    def _lake_project(self, path):
++        path.mkdir(parents=True)
++        (path / "lakefile.toml").write_text('name = "lean_verifier"\n', encoding="utf-8")
++
++    def test_finds_project_next_to_the_server_folder(self, tmp_path, monkeypatch):
++        from core.config import Settings
++
++        self._lake_project(tmp_path / "lean_verifier")  # SLean/lean_verifier
++        (tmp_path / "notes2latex").mkdir()  # SLean/notes2latex, where the server starts
++        monkeypatch.chdir(tmp_path / "notes2latex")
++        monkeypatch.delenv("NOTES2LATEX_LEAN_PROJECT_DIR", raising=False)
++        found = Settings(_env_file=None).lean_project_dir
++        assert found.resolve() == (tmp_path / "lean_verifier").resolve()
++
++    def test_prefers_a_project_inside_the_server_folder(self, tmp_path, monkeypatch):
++        from core.config import Settings
++
++        self._lake_project(tmp_path / "lean_verifier")
++        self._lake_project(tmp_path / "notes2latex" / "lean_verifier")
++        monkeypatch.chdir(tmp_path / "notes2latex")
++        monkeypatch.delenv("NOTES2LATEX_LEAN_PROJECT_DIR", raising=False)
++        found = Settings(_env_file=None).lean_project_dir
++        assert found.resolve() == (tmp_path / "notes2latex" / "lean_verifier").resolve()
++
++    def test_environment_variable_wins(self, tmp_path, monkeypatch):
++        from core.config import Settings
++
++        self._lake_project(tmp_path / "lean_verifier")
++        monkeypatch.chdir(tmp_path)
++        monkeypatch.setenv("NOTES2LATEX_LEAN_PROJECT_DIR", str(tmp_path / "elsewhere"))
++        assert Settings(_env_file=None).lean_project_dir == tmp_path / "elsewhere"
++
++    def test_falls_back_to_default_when_nothing_found(self, tmp_path, monkeypatch):
++        from core.config import Settings
++
++        monkeypatch.chdir(tmp_path)
++        monkeypatch.delenv("NOTES2LATEX_LEAN_PROJECT_DIR", raising=False)
++        assert Settings(_env_file=None).lean_project_dir.name == "lean_verifier"

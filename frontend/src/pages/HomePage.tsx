@@ -53,6 +53,15 @@ function StatusBadge({ status }: { status: JobStatus }) {
           Processing
         </Badge>
       );
+    case "formalizing":
+    case "verifying":
+      return (
+        <Badge variant="secondary">
+          <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+          Checking with Lean
+        </Badge>
+      );
+    case "awaiting_statement":
     case "awaiting_confirmation":
       return (
         <Badge

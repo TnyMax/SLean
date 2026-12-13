@@ -16,10 +16,11 @@ import {
   FilterX,
 } from "lucide-react";
 import { useCopyToClipboard } from "@/lib/hooks";
+import { ConfirmStepsView } from "@/components/ConfirmStepsView";
 import {
-  ConfirmedStepsView,
-  ConfirmStepsView,
-} from "@/components/ConfirmStepsView";
+  VerificationView,
+  type VerificationStatus,
+} from "@/components/VerificationView";
 import { PageImagePanel } from "@/components/PageImagePanel";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -566,14 +567,22 @@ type ViewStatus =
   | "loading"
   | "processing"
   | "awaiting_confirmation"
-  | "confirmed"
-  | "completed"
+  | VerificationStatus
   | "failed";
 
-/** Statuses where the pipeline is not running, so there is nothing to stream. */
-const SETTLED = ["awaiting_confirmation", "confirmed", "completed"] as const;
+/** Statuses past transcription: no event stream; Lean stages are polled instead. */
+const SETTLED = [
+  "awaiting_confirmation",
+  "confirmed",
+  "formalizing",
+  "awaiting_statement",
+  "verifying",
+  "completed",
+] as const;
 const isSettled = (s: string): s is (typeof SETTLED)[number] =>
   (SETTLED as readonly string[]).includes(s);
+const isVerificationStage = (s: string): s is VerificationStatus =>
+  isSettled(s) && s !== "awaiting_confirmation";
 
 export function JobPage() {
   const { id } = useParams<{ id: string }>();
@@ -652,6 +661,20 @@ export function JobPage() {
     };
   }, [id, navigate]);
 
+  // While Lean works in the background, poll the job every 2 seconds.
+  useEffect(() => {
+    if (!id || (status !== "formalizing" && status !== "verifying")) return;
+    const timer = setInterval(() => {
+      getJob(id)
+        .then((j) => {
+          setJob(j);
+          if (isSettled(j.status)) setStatus(j.status);
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [id, status]);
+
   if (status === "loading") {
     return (
       <div className="container mx-auto max-w-4xl py-8 px-4 text-center text-muted-foreground">
@@ -678,8 +701,20 @@ export function JobPage() {
           onConfirmed={() => setStatus("confirmed")}
         />
       )}
-      {status === "confirmed" && id && <ConfirmedStepsView jobId={id} />}
-      {status === "completed" && job && <ResultView job={job} />}
+      {isVerificationStage(status) &&
+        id &&
+        !(status === "completed" && !job?.has_report) && (
+          <VerificationView
+            jobId={id}
+            status={status}
+            errorMessage={job?.error_message ?? null}
+            onStatusChange={setStatus}
+          />
+        )}
+      {/* Older notes2latex jobs have no Lean report: show the original result view */}
+      {status === "completed" && job && !job.has_report && (
+        <ResultView job={job} />
+      )}
       {status === "failed" && <FailedView errorMessage={errorMessage} />}
     </div>
   );

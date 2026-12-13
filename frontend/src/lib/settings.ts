@@ -33,3 +33,12 @@ export function saveSettings(settings: AppSettings): void {
 export function getEffectiveModel(settings: AppSettings): string {
   return settings.useCustomModel ? settings.customModel : settings.model;
 }
+
+/** The model settings each LLM-backed request sends to the server. */
+export function llmConfig(): { model?: string; api_key?: string } {
+  const settings = loadSettings();
+  return {
+    model: getEffectiveModel(settings) || undefined,
+    api_key: settings.apiKey || undefined,
+  };
+}

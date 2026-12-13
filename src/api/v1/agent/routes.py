@@ -37,6 +37,7 @@ from core.config import get_settings
 from db.engine import engine, get_session
 from db.models import Job, JobStatus
 from db.repository import JobRepository
+from verifier.models import REPORT_FILENAME
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 preamble_router = APIRouter(prefix="/preamble", tags=["preamble"])
@@ -230,6 +231,7 @@ def _build_job_response(job) -> JobResponse:
         has_tex=job.has_tex,
         input_mode=job.input_mode,
         problem_statement=job.problem_statement,
+        has_report=(_get_job_dir(job.id) / "output" / REPORT_FILENAME).exists(),
     )
 
 

@@ -1,9 +1,12 @@
 import { EVENT_TYPES } from "./types";
+import { llmConfig } from "./settings";
 import type {
   JobResponse,
+  LeanStatement,
   PagesResponse,
   ProgressEvent,
   StepsResponse,
+  VerificationReport,
 } from "./types";
 
 const API_BASE = "/api/v1";
@@ -144,5 +147,48 @@ export async function confirmSteps(
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(err.detail || "Failed to confirm steps");
   }
+  return res.json();
+}
+
+async function postJson<T>(path: string, body: unknown): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Request failed (${res.status})`);
+  }
+  return res.json();
+}
+
+/** Start translating the locked problem into a Lean theorem. */
+export function startFormalization(jobId: string): Promise<JobResponse> {
+  return postJson(`/jobs/${jobId}/statement/formalize`, llmConfig());
+}
+
+export async function getStatement(jobId: string): Promise<LeanStatement> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}/statement`);
+  if (!res.ok) throw new Error("Failed to fetch the Lean statement");
+  return res.json();
+}
+
+/** The second gate: lock the (possibly edited) Lean statement and start verification. */
+export function confirmStatement(
+  jobId: string,
+  binders: string,
+  goal: string,
+): Promise<LeanStatement> {
+  return postJson(`/jobs/${jobId}/statement/confirm`, {
+    binders,
+    goal,
+    config: llmConfig(),
+  });
+}
+
+export async function getReport(jobId: string): Promise<VerificationReport> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}/report`);
+  if (!res.ok) throw new Error("Failed to fetch the verification report");
   return res.json();
 }

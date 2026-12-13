@@ -1,10 +1,8 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
 import {
   AlertTriangle,
   CheckCircle2,
   Loader2,
-  Lock,
   Plus,
   Trash2,
 } from "lucide-react";
@@ -281,59 +279,6 @@ export function ConfirmStepsView({
           </Button>
         </CardContent>
       </Card>
-    </div>
-  );
-}
-
-/** Read-only view of the locked steps after confirmation. */
-export function ConfirmedStepsView({ jobId }: { jobId: string }) {
-  const [review, setReview] = useState<StepsResponse | null>(null);
-
-  useEffect(() => {
-    getSteps(jobId)
-      .then(setReview)
-      .catch(() => setReview(null));
-  }, [jobId]);
-
-  if (!review) {
-    return (
-      <p className="text-sm text-muted-foreground text-center">Loading...</p>
-    );
-  }
-
-  return (
-    <div className="space-y-4">
-      <Card className="border-green-300">
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-green-700">
-            <Lock className="h-5 w-5" />
-            Solution confirmed
-          </CardTitle>
-          <CardDescription>
-            {review.steps.length} step{review.steps.length !== 1 ? "s" : ""}{" "}
-            locked. Lean 4 verification starts from this exact text.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <ProblemStatement latex={review.problem_statement} />
-          <ol className="space-y-2">
-            {review.steps.map((s) => (
-              <li
-                key={s.number}
-                className="flex gap-3 rounded-md border px-3 py-2"
-              >
-                <span className="text-sm font-semibold w-14 shrink-0">
-                  Step {s.number}
-                </span>
-                <MathPreview latex={s.latex} />
-              </li>
-            ))}
-          </ol>
-        </CardContent>
-      </Card>
-      <Button asChild className="w-full">
-        <Link to="/">Check another solution</Link>
-      </Button>
     </div>
   );
 }

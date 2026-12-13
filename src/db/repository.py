@@ -69,6 +69,19 @@ class JobRepository:
         job.status = JobStatus.CONFIRMED
         await self._session.commit()
 
+    async def set_status(
+        self, job_id: str, status: JobStatus, error_message: str | None = None
+    ) -> None:
+        """Move a job to *status*; *error_message* is shown to the user (None clears it)."""
+        job = await self._require_job(job_id)
+        if job is None:
+            return
+        job.status = status
+        job.error_message = error_message
+        if status == JobStatus.COMPLETED:
+            job.completed_at = datetime.now(timezone.utc)
+        await self._session.commit()
+
     async def mark_completed(self, job_id: str, has_pdf: bool, has_tex: bool) -> None:
         job = await self._require_job(job_id)
         if job is None:

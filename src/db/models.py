@@ -11,7 +11,10 @@ class JobStatus(str, Enum):
     PROCESSING = "processing"  # transcribing
     AWAITING_CONFIRMATION = "awaiting_confirmation"  # paused at the human gate
     CONFIRMED = "confirmed"  # steps frozen; ready for Lean verification
-    COMPLETED = "completed"
+    FORMALIZING = "formalizing"  # translating the problem into a Lean theorem
+    AWAITING_STATEMENT = "awaiting_statement"  # paused: student confirms the Lean statement
+    VERIFYING = "verifying"  # Lean is checking the steps
+    COMPLETED = "completed"  # verification report ready
     FAILED = "failed"
 
 
