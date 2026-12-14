@@ -26,6 +26,7 @@ from verifier.formalize import (
     formalize_statement,
     formalize_steps,
     propose_counterexamples,
+    propose_hints,
     repair_steps,
 )
 from verifier.lean_runner import default_workers, run_lean, run_lean_files
@@ -35,6 +36,7 @@ from verifier.lean_source import (
     PROBLEM,
     REFUTES,
     UnsafeLeanError,
+    binder_variables,
     build_counterexample_file,
     build_shadow_file,
     build_statement_check,
@@ -171,16 +173,16 @@ async def _verify(
     forward_parts = {FOLLOWS, CONCLUSION} | ({PROBLEM} if not earlier else set())
     forward = build_verification_file(statement, formal, frozenset(forward_parts), claims)
     refute = build_verification_file(statement, formal, frozenset({REFUTES}), claims)
-    runs = await run_lean_files(
-        [
-            (forward.source, lean.work_dir / "verify.lean"),
-            (refute.source, lean.work_dir / "refute.lean"),
-        ],  # fmt: skip
-        lean.project_dir,
-        lean.timeout,
-        lean.workers,
-    )
-    outcomes = {**read_outcomes(forward, runs[0]), **read_outcomes(refute, runs[1])}
+    files = [(forward.source, lean.work_dir / "verify.lean")]
+    refute_path = lean.work_dir / "refute.lean"
+    if refute.declarations:
+        files.append((refute.source, refute_path))
+    else:
+        refute_path.unlink(missing_ok=True)
+    runs = await run_lean_files(files, lean.project_dir, lean.timeout, lean.workers)
+    outcomes = read_outcomes(forward, runs[0])
+    if refute.declarations:
+        outcomes.update(read_outcomes(refute, runs[1]))
     timed_out = any(run.timed_out for run in runs)
     values = _initial_counterexamples(statement, formal)
     by_number = {f.number: f for f in formal}
@@ -199,11 +201,35 @@ async def _verify(
     }
     if undecided:
         await stages.set(undecided, Stage.COUNTEREXAMPLES)
-        more_outcomes, more_values = await _falsify(statement, formal, undecided, config, lean)
-        outcomes.update(more_outcomes)
-        values.update(more_values)
+        candidates, hints = await _candidates(statement, formal, undecided, config, lean)
+        retry = []
+        if hints:
+            for n, hint in hints.items():
+                by_number[n].proof = hint
+            # Rebuild the chain too, so a successful hint can certify the whole solution.
+            forward = build_verification_file(statement, formal, frozenset(forward_parts), claims)
+            retry.append((forward, lean.work_dir / "verify.lean"))
+        witnesses, assignments = build_counterexample_file(statement, formal, candidates, refute)
+        if assignments:
+            retry.append((witnesses, refute_path))
+            values.update(assignments)
+        if retry:
+            runs = await run_lean_files(
+                [(file.source, path) for file, path in retry],
+                lean.project_dir, lean.timeout, lean.workers,
+            )
+            for (file, _), run in zip(retry, runs):
+                timed_out |= run.timed_out
+                for name, result in read_outcomes(file, run).items():
+                    if name not in outcomes or not outcomes[name].proved:
+                        outcomes[name] = result
         reports.update({n: judge(n) for n in undecided})
     await stages.set(numbers, Stage.DONE)
+
+    # Include Lean-confirmed second-pass witnesses in the downloadable file.
+    for n, report in reports.items():
+        if report.verdict == Verdict.ERROR_FOUND and report.counterexample:
+            by_number[n].counterexample = report.counterexample
 
     # e. The report.
     step_reports = [*earlier_reports, *(reports[n] for n in sorted(numbers))]
@@ -238,13 +264,19 @@ async def _repair_invalid(
     """
     bad: dict[int, str] = {}
     for attempt in range(REPAIR_ATTEMPTS + 1):
-        check = build_typecheck_file(statement, formal)
-        if not check.declarations:
+        checks = [
+            build_typecheck_file(statement, formal, only=f.number)
+            for f in formal if f.number in numbers and (f.kind == "claim" or f.defines or f.assumes)
+        ]
+        if not checks:
             return formal
-        run = await run_lean(
-            check.source, lean.work_dir / "typecheck.lean", lean.project_dir, lean.timeout
+        runs = await run_lean_files(
+            [(c.source, lean.work_dir / f"typecheck_{c.declarations[0].step}.lean") for c in checks],
+            lean.project_dir, lean.timeout, lean.workers,
         )
-        bad = {n: error for n, error in typecheck_errors(check, run).items() if n in numbers}
+        bad = {}
+        for check, run in zip(checks, runs):
+            bad.update(typecheck_errors(check, run))
         if not bad or attempt == REPAIR_ATTEMPTS:
             break
         logger.info("Repairing translations of steps %s", sorted(bad))
@@ -256,15 +288,24 @@ async def _repair_invalid(
     ]
 
 
-async def _falsify(
+async def _hints(
+    statement: FormalStatement, formal: list[FormalStep], numbers: set[int], config: AgentConfig
+) -> dict[int, str]:
+    try:
+        return await propose_hints(statement, formal, numbers, config)
+    except Exception:
+        logger.exception("Proof hints unavailable")
+        return {}
+
+
+async def _candidates(
     statement: FormalStatement,
     formal: list[FormalStep],
     numbers: set[int],
     config: AgentConfig,
     lean: LeanSettings,
-) -> tuple[dict[str, Outcome], dict[str, dict[str, str]]]:
-    """Collect counterexample candidates from the LLM and from ``plausible`` (in parallel),
-    then let Lean check every candidate in one file."""
+) -> tuple[dict[int, list[dict]], dict[int, str]]:
+    """Collect guesses independently of proof hints and shadow-check eligibility."""
     shadow = build_shadow_file(statement, formal, numbers)
 
     async def from_llm() -> dict[int, list[dict]]:
@@ -282,25 +323,25 @@ async def _falsify(
         )
         return shadow_candidates(shadow, run, statement.binders)
 
-    proposed, found = await asyncio.gather(from_llm(), from_plausible())
+    proposed, found, hints = await asyncio.gather(
+        from_llm(), from_plausible(), _hints(statement, formal, numbers, config)
+    )
+    variables = binder_variables(statement.binders)
+    # A cheap boundary probe for ordered positive triples, even if the LLM abstains.
+    probes = []
+    if len(variables) == 3 and all(v.type in {"ℝ", "Real"} for v in variables):
+        probes = [dict(zip((v.name for v in variables), ("1/2", "2", "2")))]
     candidates: dict[int, list[dict]] = {}
     for number in numbers:
         unique = []
-        for values in [*proposed.get(number, []), *found.get(number, [])]:
+        ordered = any(s.assumes for s in formal if s.number <= number)
+        fallback = probes if ordered else []
+        for values in [*fallback, *proposed.get(number, []), *found.get(number, [])]:
             if values not in unique:
                 unique.append(values)
         if unique:
             candidates[number] = unique
-    if not candidates:
-        return {}, {}
-
-    lean_file, values_by_name = build_counterexample_file(statement, formal, candidates)
-    if not lean_file.declarations:
-        return {}, {}
-    run = await run_lean(
-        lean_file.source, lean.work_dir / "counterexamples.lean", lean.project_dir, lean.timeout
-    )
-    return read_outcomes(lean_file, run), values_by_name
+    return candidates, hints
 
 
 def _initial_counterexamples(
