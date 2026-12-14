@@ -109,6 +109,7 @@ async def propose_counterexamples(
             "number": f.number,
             "claim": f.prop,
             "earlier_claims": [e.prop for e in formal if e.kind == "claim" and e.number < f.number],
+            "assumptions": [a for e in formal if e.number <= f.number for a in e.assumes],
             "definitions": [vars(d) for e in formal if e.number <= f.number for d in e.defines],
         }
         for f in formal
@@ -135,12 +136,15 @@ def to_formal_step(number: int, item: dict) -> FormalStep:
     """Build a FormalStep, dropping anything that isn't safe to put in a Lean file."""
     try:
         defines = [_definition(d) for d in item.get("defines") or []]
+        assumes = [check_fragment(str(a), "Assumption") for a in item.get("assumes") or []]
     except UnsafeLeanError as exc:
-        return FormalStep(number, "failed", note=f"rejected definition ({exc})")
+        return FormalStep(number, "failed", note=f"rejected definition or assumption ({exc})")
 
     if item.get("kind") != "claim":
         note = str(item.get("note") or "no mathematical claim")
-        return FormalStep(number, "note", note=note, defines=defines)
+        # A step that only assumes something ("WLOG a ≤ b ≤ c") is a WLOG step.
+        kind = "wlog" if assumes else "note"
+        return FormalStep(number, kind, note=note, defines=defines, assumes=assumes)
     try:
         prop = check_fragment(str(item.get("prop", "")), "Proposition")
     except UnsafeLeanError as exc:
@@ -149,7 +153,13 @@ def to_formal_step(number: int, item: dict) -> FormalStep:
     proof = _safe_or_empty(str(item.get("proof") or ""))
     counterexample = _safe_values(item.get("counterexample") or {})
     return FormalStep(
-        number, "claim", prop=prop, proof=proof, counterexample=counterexample, defines=defines
+        number,
+        "claim",
+        prop=prop,
+        proof=proof,
+        counterexample=counterexample,
+        defines=defines,
+        assumes=assumes,
     )
 
 
@@ -167,6 +177,7 @@ def _describe(step: FormalStep) -> dict:
         "kind": step.kind,
         "prop": step.prop,
         "defines": [vars(d) for d in step.defines],
+        "assumes": step.assumes,
         "note": step.note,
     }
 

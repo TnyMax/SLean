@@ -1,14 +1,17 @@
 """Build the Lean 4 files we ask Lean to check.
 
-For every student claim ``k`` we write two independent theorems:
+For every student claim ``k`` we write up to two independent theorems:
 
-* ``step_k``: the claim follows from the problem's hypotheses, the names defined so far and
-  the earlier claims (passed in as hypotheses ``s1``, ``s2``, …). Proved -> VERIFIED.
-* ``step_k_refuted``: NOT for all values satisfying those hypotheses does the claim hold.
-  If Lean proves this (by checking a counterexample), the step is ERROR_FOUND.
+* ``step_k``: the claim follows from the problem's hypotheses, the names defined so far,
+  any WLOG assumptions and the earlier claims (``s1``, ``s2``, …). Proved -> VERIFIED.
+* ``step_k_refuted`` / ``step_k_cex_j``: a *witness* theorem. It fixes concrete values
+  with ``let`` (``let a : ℝ := 1/2``, and every definition such as ``let d : ℝ := …``) and
+  states that at those values every hypothesis, assumption and earlier claim holds, and
+  the claim fails. If Lean proves that, the step is ERROR_FOUND.
 
 Then ``conclusion`` asks whether the official goal follows from all the claims, and
-``problem`` chains everything inside the locked theorem. Each theorem is followed by
+``problem`` chains everything inside the locked theorem (left out when a WLOG assumption
+was made, because nothing here proves the assumption). Each theorem is followed by
 ``#print axioms`` so we can see whether it really needed ``sorry``.
 
 The same pieces are cut into separate files so they can run in parallel: a cheap
@@ -20,8 +23,8 @@ Lean can run code. So every fragment must pass ``check_fragment`` before it goes
 """
 
 import re
-from dataclasses import dataclass
-from itertools import combinations
+from dataclasses import dataclass, field
+from itertools import combinations, permutations
 
 from verifier.models import Definition, FormalStatement, FormalStep
 
@@ -32,20 +35,22 @@ STANDARD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 FOLLOWS, REFUTES, CONCLUSION, PROBLEM = "follows", "refutes", "conclusion", "problem"
 ALL_PARTS = frozenset({FOLLOWS, REFUTES, CONCLUSION, PROBLEM})
 
-# After plugging in a counterexample, these evaluate the claim to False.
-REFUTE_TACTICS = (
-    "norm_num",
-    "simp",
-    "decide",
-    "norm_num [Int.even_iff, Int.odd_iff, Nat.even_iff, Nat.odd_iff]",
-)
+PARITY = "norm_num [Int.even_iff, Int.odd_iff, Nat.even_iff, Nat.odd_iff]"
+# Facts about concrete numbers: evaluate them (min/max need their definitions unfolded).
+NUMERIC_TACTICS = ("norm_num", "norm_num [min_def, max_def]", "simp", "decide", PARITY)
+MIN_MAX_LEMMAS = "ge_iff_le, gt_iff_lt, le_min_iff, min_le_iff, le_max_iff, max_le_iff"
 
 NUMBER_TYPES = frozenset({"ℕ", "ℤ", "ℚ", "ℝ", "ℂ", "Nat", "Int", "Rat", "Real", "Complex"})
 INTEGER_TYPES = frozenset({"ℕ", "ℤ", "Nat", "Int"})
+_NATURAL_TYPES = frozenset({"ℕ", "Nat"})
 _HINT_TYPES = frozenset({"ℤ", "ℚ", "ℝ", "Int", "Rat", "Real"})  # where sq_nonneg (a - b) helps
 _FUNCTION_TYPE = re.compile(r"^[ℕℤℚℝℂ](\s*→\s*[ℕℤℚℝℂ])+$")  # e.g. f : ℝ → ℝ
 _NAME = re.compile(r"^[^\W\d][\w']*$")  # a plain Lean identifier such as d, x1 or a'
 _REAL_ONLY = re.compile(r"Real\.|√|π|rexp|Complex")  # no ℚ version: skip the shadow check
+_UNDECIDABLE = re.compile(r"[∀∃]")  # plausible can't test such a hypothesis
+_MIN_MAX = re.compile(r"\b(min|max)\b")
+# "∀ x y : ℝ, …" or "∀ (x y : ℝ), …" -> names "x y", type "ℝ", body "…"
+_FORALL = re.compile(r"^∀\s*\(?\s*([^\W\d][\w' ]*?)\s*:\s*([^,()]+?)\s*\)?\s*,\s*(.+)$")
 _COUNTEREXAMPLE_LINE = re.compile(r"^\s*([^\W\d][\w']*)\s*:=\s*(.+?)\s*$", re.MULTILINE)
 
 # Anything that could start a new command, run code, or fake a proof.
@@ -94,7 +99,7 @@ def check_statement(statement: FormalStatement) -> FormalStatement:
 
 
 # ---------------------------------------------------------------------------
-# Reading the binders: which names are variables, and of what type
+# Reading the binders: which names are variables, and which are hypotheses
 # ---------------------------------------------------------------------------
 
 
@@ -121,43 +126,109 @@ def binder_groups(binders: str) -> list[tuple[list[str], str]]:
     return groups
 
 
-def leading_variables(binders: str) -> list[Variable]:
-    """The variables declared before the first hypothesis, in order.
+def _is_variable_type(type_: str) -> bool:
+    return type_ in NUMBER_TYPES or bool(_FUNCTION_TYPE.match(type_))
 
-    Counterexample values are plugged in by position, and only these come first in
-    ``∀ (a b : ℝ) (ha : 0 < a) …``, so they are the ones a counterexample must give.
+
+def binder_variables(binders: str) -> list[Variable]:
+    """Every variable of the problem, in order: ``(a b : ℝ) (ha : 0 < a)`` -> a, b."""
+    return [
+        Variable(name, type_)
+        for names, type_ in binder_groups(binders)
+        if _is_variable_type(type_)
+        for name in names
+    ]
+
+
+def binder_hypotheses(binders: str) -> list[tuple[str, str]]:
+    """Every hypothesis of the problem: ``(ha : 0 < a)`` -> ``("ha", "0 < a")``."""
+    return [
+        (name, type_)
+        for names, type_ in binder_groups(binders)
+        if not _is_variable_type(type_)
+        for name in names
+    ]
+
+
+def witness_values(binders: str, values: dict[str, str]) -> dict[str, str] | None:
+    """The values of a counterexample candidate, in declaration order, or None if unusable.
+
+    Unusable: a variable has no value, or an integer variable gets a fraction or a natural
+    number a negative value (Lean would round or reject it, and we would then show the
+    student a value that was never tested).
     """
-    variables = []
-    for names, type_ in binder_groups(binders):
-        if not (type_ in NUMBER_TYPES or _FUNCTION_TYPE.match(type_)):
-            break
-        variables.extend(Variable(name, type_) for name in names)
-    return variables
-
-
-def bind_values(binders: str, values: dict[str, str]) -> tuple[list[str], dict[str, str]] | None:
-    """Arguments for ``specialize h …`` from a counterexample, plus the values actually used.
-
-    Returns None if the candidate can't be used: a variable is missing, or a fraction is
-    given for an integer variable (Lean would silently round 1/2 to 0 and we would then
-    show the student a value that was never tested).
-    """
-    variables = leading_variables(binders)
-    if not variables:  # nothing to plug in, or binders we can't read: keep the given order
-        return [f"({value})" for value in values.values()], dict(values)
     used = {}
-    for variable in variables:
-        value = values.get(variable.name, "").strip()
-        if not value or (variable.type in INTEGER_TYPES and re.search(r"[./]", value)):
+    for variable in binder_variables(binders):
+        value = str(values.get(variable.name, "")).strip()
+        if not value:
+            return None
+        if variable.type in INTEGER_TYPES and re.search(r"[./]", value):
+            return None
+        if variable.type in _NATURAL_TYPES and value.startswith("-"):
             return None
         used[variable.name] = value
-    return [f"(({value} : {v.type}))" for v, value in zip(variables, used.values())], used
+    return used
 
 
-def square_hints(statement: FormalStatement, steps: list[FormalStep]) -> str:
-    """``sq_nonneg`` facts for nlinarith: squares of the main variables and their differences."""
-    names = [v.name for v in leading_variables(statement.binders) if v.type in _HINT_TYPES]
-    names += [d.name for s in steps for d in s.defines if d.type in _HINT_TYPES]
+# ---------------------------------------------------------------------------
+# What a step can see
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Scope:
+    """Everything available to the step being checked, besides the problem's own binders."""
+
+    definitions: list[Definition] = field(default_factory=list)  # from this step and earlier
+    hypotheses: list[tuple[str, str]] = field(default_factory=list)  # (name, prop), in order
+    claims: dict[str, FormalStep] = field(default_factory=dict)  # "s2" -> the step it came from
+
+
+def assumption_names(steps: list[FormalStep]) -> list[tuple[int, str, str]]:
+    """``(step number, name, prop)`` for every WLOG assumption: wlog1, wlog2, … in order."""
+    found = []
+    for step in steps:
+        for prop in step.assumes:
+            found.append((step.number, f"wlog{len(found) + 1}", prop))
+    return found
+
+
+def scope_of(steps: list[FormalStep], step_number: int, claims: bool = True) -> Scope:
+    """What step *step_number* may use: definitions and assumptions made up to and including
+    this step, and (if *claims*) every earlier claim as ``s<k>``."""
+    scope = Scope()
+    assumptions = {}
+    for number, name, prop in assumption_names(steps):
+        assumptions.setdefault(number, []).append((name, prop))
+    for step in steps:
+        if step.number > step_number:
+            break
+        scope.definitions.extend(step.defines)
+        scope.hypotheses.extend(assumptions.get(step.number, []))
+        if claims and step.kind == "claim" and step.number < step_number:
+            scope.hypotheses.append((f"s{step.number}", step.prop))
+            scope.claims[f"s{step.number}"] = step
+    return scope
+
+
+def _context(statement: FormalStatement, scope: Scope) -> str:
+    """Binders for a step theorem: the problem's, then definitions, then hypotheses.
+
+    Definitions come first because they only use the problem's variables (and earlier
+    definitions), while assumptions and claims may use the defined names.
+    """
+    definitions = [f"({d.name} : {d.type}) ({d.name}_def : {d.name} = {d.value})" for d in scope.definitions]  # fmt: skip
+    hypotheses = [f"({name} : {prop})" for name, prop in scope.hypotheses]
+    return _join(statement.binders, *definitions, *hypotheses)
+
+
+# ---------------------------------------------------------------------------
+# Tactics
+# ---------------------------------------------------------------------------
+
+
+def square_hints(names: list[str]) -> str:
+    """``sq_nonneg`` facts for nlinarith: squares of the given names and their differences."""
     names = names[:4]  # more hints make nlinarith slower, not smarter
     terms = names + [f"{a} - {b}" for a, b in combinations(names, 2)]
     if len(names) <= 2:
@@ -165,31 +236,98 @@ def square_hints(statement: FormalStatement, steps: list[FormalStep]) -> str:
     return ", ".join(f"sq_nonneg ({term})" for term in terms)
 
 
-def proof_tactics(hints: str) -> tuple[str, ...]:
-    """The waterfall tried after the LLM's own proof: every cheap tactic, then the slow ones.
+def hint_names(statement: FormalStatement, scope: Scope) -> list[str]:
+    """Names worth squaring for this step: only those actually in its scope."""
+    names = [v.name for v in binder_variables(statement.binders) if v.type in _HINT_TYPES]
+    return names + [d.name for d in scope.definitions if d.type in _HINT_TYPES]
 
-    Each must close the goal by itself. ``subst_vars`` replaces defined names by their
-    values and ``field_simp`` clears denominators, so the polynomial tactics apply. The
-    order matters: if a slow tactic uses up Lean's time budget (maxHeartbeats), Lean stops
-    the whole proof, so nothing placed after it is tried.
+
+def lemma_instances(statement: FormalStatement, scope: Scope) -> list[str]:
+    """Apply earlier universal claims to the names in scope.
+
+    For ``s2 : ∀ x y : ℝ, x * y ≥ 1 → P x y`` and names a, b, c, d this gives
+    ``s2 a b (by assumption)``, ``s2 c d (by assumption)``, … Each premise is looked up
+    among the hypotheses (students usually prove ``a * b ≥ 1`` as an earlier step), so an
+    instance whose premise isn't there simply fails and is skipped.
     """
+    typed = [(v.name, v.type) for v in binder_variables(statement.binders)]
+    typed += [(d.name, d.type) for d in scope.definitions]
+    instances = []
+    for name, prop in scope.hypotheses:
+        if not (match := _FORALL.match(prop)):
+            continue
+        arity, type_ = len(match.group(1).split()), match.group(2)
+        premises = " (by assumption)" * _top_level_arrows(match.group(3))
+        candidates = [n for n, t in typed if t == type_][:4]
+        for args in list(permutations(candidates, arity))[:12]:
+            instances.append(f"{name} {' '.join(args)}{premises}")
+    return instances
+
+
+def _top_level_arrows(text: str) -> int:
+    """How many premises ``A → B → C`` has: arrows outside any brackets."""
+    depth, count = 0, 0
+    for char in text:
+        depth += char in "([{⟨"
+        depth -= char in ")]}⟩"
+        count += char == "→" and depth == 0
+    return count
+
+
+def proof_tactics(statement: FormalStatement, scope: Scope, prop: str) -> tuple[str, ...]:
+    """The waterfall tried after the LLM's own proof for one step.
+
+    Each must close the goal by itself. Cheap tactics come first: if a slow one uses up
+    Lean's time budget (maxHeartbeats), Lean stops the whole proof and nothing after it is
+    tried. Folding a definition back (``rw [← d_def]`` turns ``(a + b + c) / 3`` into ``d``)
+    keeps polynomials small; substituting it (``subst_vars``) expands them, so that is last.
+    """
+    hints = square_hints(hint_names(statement, scope))
     nl = f"nlinarith [{hints}]" if hints else "nlinarith"
-    return (
-        "norm_num",
-        "simp_all",
-        "omega",
-        "ring_nf",
-        "linarith",
-        "positivity",
-        "(field_simp; ring_nf)",
-        "(subst_vars; ring_nf)",
-        "(subst_vars; linarith)",
-        nl,
-        f"(ring_nf; {nl})",
-        f"(field_simp; {nl})",
-        f"(subst_vars; {nl})",
-        "grind",
+    fold = "".join(f"(try rw [← {d.name}_def]); " for d in scope.definitions)
+    text = _context(statement, scope) + " " + prop
+
+    tactics = ["norm_num", "simp_all", "omega", "ring_nf", "linarith", "positivity"]
+    tactics.append("(field_simp; ring_nf)")
+    if scope.definitions:
+        tactics += [f"({fold}ring_nf)", f"({fold}linarith)", "(subst_vars; ring_nf)"]
+    if _MIN_MAX.search(text):
+        unfold = f"simp only [{MIN_MAX_LEMMAS}] at *; (try casesm* _ ∧ _)"
+        tactics += [f"({unfold}; linarith)", f"({unfold}; {nl})"]
+    # Earlier lemmas applied to the names in scope, each kept only if it can be built.
+    instances = "; ".join(
+        f"(try have inst{k} := {term})"
+        for k, term in enumerate(lemma_instances(statement, scope), 1)
     )
+    if instances:
+        tactics.append(f"({instances}; linarith)")
+    if scope.definitions:
+        tactics.append(f"({fold}{nl})")
+    tactics += [nl, f"(ring_nf; {nl})", f"(field_simp; {nl})"]
+    if instances:  # nlinarith also multiplies pairs of them (the mul_le_mul step)
+        tactics += [f"({instances}; {fold}nlinarith)", f"({instances}; {fold}{nl})"]
+    if scope.definitions:
+        tactics.append(f"(subst_vars; {nl})")
+    tactics.append("grind")
+    return tuple(tactics)
+
+
+def fact_tactics(prop: str, own_proof: str = "") -> tuple[str, ...]:
+    """Prove a hypothesis or earlier claim at a concrete witness (after the lets are unfolded).
+
+    Most such facts are plain numbers (``0 < 1/2``); an earlier universal claim
+    (``∀ x y : ℝ, …``) is proved again, first with the proof the LLM gave for it.
+    """
+    match = _FORALL.match(prop)
+    # A number fact: evaluate it first. A universal claim: its own proof is the best bet.
+    tactics = [own_proof, *NUMERIC_TACTICS] if match else [*NUMERIC_TACTICS, own_proof]
+    if match:
+        names = match.group(1).split()
+        intro = f"intro {' '.join(names)}; intros"
+        hints = square_hints(names)
+        tactics += [f"({intro}; ring_nf)", f"({intro}; positivity)", f"({intro}; nlinarith [{hints}])"]  # fmt: skip
+    tactics.append("grind")
+    return tuple(t for t in tactics if t)
 
 
 # ---------------------------------------------------------------------------
@@ -221,13 +359,17 @@ class _FileBuilder:
         self, name: str, role: str, step: int, header: str, proof: list[str], axioms: bool = True
     ) -> None:
         start = len(self.lines) + 1
-        self.lines.append(header + " :=")  # proof starts on the next line, see header_line
+        # The statement may span several lines (witness theorems); the proof starts after it.
+        self.lines.extend((header + " :=").split("\n"))
         self.lines.append("  by")
         self.lines.extend("    " + tactic for tactic in proof)
         if axioms:
             self.lines.append(f"#print axioms {name}")
         self.declarations.append(Declaration(name, role, step, start, len(self.lines)))
         self.lines.append("")
+
+    def comment(self, text: str) -> None:
+        self.lines.extend([f"-- {text}", ""])
 
     def build(self) -> LeanFile:
         return LeanFile(source="\n".join(self.lines), declarations=self.declarations)
@@ -242,12 +384,13 @@ def build_typecheck_file(statement: FormalStatement, steps: list[FormalStep]) ->
     """Is each translation valid Lean? Fast: no proof search, every proof is ``sorry``.
 
     Earlier *claims* are left out of the context on purpose, so one bad claim can't make
-    the following steps look bad too. Definitions stay in, because later steps use them.
+    the following steps look bad too. Definitions and assumptions stay in (and are checked
+    here), because later steps use them.
     """
     builder = _FileBuilder()
     for step in steps:
-        if step.kind == "claim" or step.defines:
-            context = _context(statement, steps, step.number, claims=False)
+        if step.kind == "claim" or step.defines or step.assumes:
+            context = _context(statement, scope_of(steps, step.number, claims=False))
             goal = step.prop if step.kind == "claim" else "True"
             name = f"typecheck_{step.number}"
             builder.add(name, "typecheck", step.number, _theorem(name, context, goal), ["sorry"], axioms=False)  # fmt: skip
@@ -266,38 +409,88 @@ def build_verification_file(
     file, so the result for a step never depends on how the work is split into files.
     """
     builder = _FileBuilder()
-    tactics = proof_tactics(square_hints(statement, steps))
-    claims = [s for s in steps if s.kind == "claim"]
+    has_variables = bool(binder_variables(statement.binders))
 
-    for step in claims:
-        if numbers is not None and step.number not in numbers:
+    for step in steps:
+        if step.kind != "claim" or (numbers is not None and step.number not in numbers):
             continue
         n = step.number
-        context = _context(statement, steps, n)
+        scope = scope_of(steps, n)
         if FOLLOWS in parts:
-            builder.add(f"step_{n}", FOLLOWS, n, _theorem(f"step_{n}", context, step.prop), [
-                _first(step.proof, tactics),
-            ])  # fmt: skip
+            tactics = proof_tactics(statement, scope, step.prop)
+            header = _theorem(f"step_{n}", _context(statement, scope), step.prop)
+            builder.add(f"step_{n}", FOLLOWS, n, header, [_first(step.proof, tactics)])
         if REFUTES in parts:
-            bound = bind_values(statement.binders, step.counterexample)
-            args = bound[0] if bound and step.counterexample else []
-            name = f"step_{n}_refuted"
-            builder.add(name, REFUTES, n, *_refutation(name, context, step.prop, args))
+            # The LLM's own counterexample, if any; a step with no variables needs none.
+            values = witness_values(statement.binders, step.counterexample)
+            if (step.counterexample and values) or not has_variables:
+                header, proof = witness_theorem(f"step_{n}_refuted", statement, steps, step, values or {})  # fmt: skip
+                builder.add(f"step_{n}_refuted", REFUTES, n, header, proof)
 
-    everything = _context(statement, steps, len(steps) + 1)
+    everything = scope_of(steps, max((s.number for s in steps), default=0) + 1)
     if CONCLUSION in parts:
-        builder.add("conclusion", CONCLUSION, 0, _theorem("conclusion", everything, statement.goal), [
-            _first("assumption", tactics),
-        ])  # fmt: skip
+        tactics = proof_tactics(statement, everything, statement.goal)
+        header = _theorem("conclusion", _context(statement, everything), statement.goal)
+        builder.add("conclusion", CONCLUSION, 0, header, [_first("assumption", tactics)])
     if PROBLEM in parts:
-        builder.add("problem", PROBLEM, 0, statement.signature(), [*_chain(steps), "apply conclusion <;> assumption"])  # fmt: skip
+        if any(s.assumes for s in steps):
+            builder.comment(
+                "`theorem problem` is not assembled: the solution assumes something without "
+                "proof (WLOG), and nothing here proves that the assumption loses no generality."
+            )
+        else:
+            builder.add("problem", PROBLEM, 0, statement.signature(), [*_chain(steps), "apply conclusion <;> assumption"])  # fmt: skip
     return builder.build()
+
+
+def witness_theorem(
+    name: str,
+    statement: FormalStatement,
+    steps: list[FormalStep],
+    step: FormalStep,
+    values: dict[str, str],
+) -> tuple[str, list[str]]:
+    """A theorem saying: at these values, everything the step may assume holds, and the
+    step's claim fails. Proving it shows the step does not follow.
+
+        theorem step_4_cex_1 :
+            let a : ℝ := 1/2
+            …
+            let d : ℝ := (a + b + c) / 3
+            (0 < a) ∧ … ∧ (wlog1-prop) ∧ (s2-prop) ∧ ¬ (claim) :=
+          by
+            dsimp only                  -- replace every let by its value
+            refine ⟨?_, …, ?_⟩          -- one goal per fact
+            · -- ha : 0 < a
+              first | (norm_num; done) | …
+
+    Every variable and definition is a ``let``, so no hypothesis is left unproved inside a
+    ``∀`` (which is why plugging values into ``¬ ∀ …`` fails in real Lean).
+    """
+    scope = scope_of(steps, step.number)
+    lets = [f"let {v.name} : {v.type} := {values[v.name]}" for v in binder_variables(statement.binders)]  # fmt: skip
+    lets += [f"let {d.name} : {d.type} := {d.value}" for d in scope.definitions]
+
+    facts = [(n, p, "") for n, p in binder_hypotheses(statement.binders)]
+    facts += [(n, p, c.proof if (c := scope.claims.get(n)) else "") for n, p in scope.hypotheses]
+    conjuncts = [f"({prop})" for _, prop, _ in facts] + [f"¬ ({step.prop})"]
+
+    header = "\n".join([f"theorem {name} :", *(f"    {line}" for line in lets), "    " + " ∧ ".join(conjuncts)])  # fmt: skip
+    proof = ["dsimp only"] if lets else []
+    negation = _first("", (*NUMERIC_TACTICS, "(push_neg; norm_num)"))
+    if not facts:
+        return header, [*proof, negation]
+    proof.append("refine ⟨" + ", ".join(["?_"] * len(conjuncts)) + "⟩")
+    for fact_name, prop, own_proof in facts:
+        proof += [f"· -- {fact_name} : {prop}", "  " + _first("", fact_tactics(prop, own_proof))]
+    proof += ["· -- the step fails here", "  " + negation]
+    return header, proof
 
 
 def build_counterexample_file(
     statement: FormalStatement, steps: list[FormalStep], candidates: dict[int, list[dict]]
 ) -> tuple[LeanFile, dict[str, dict[str, str]]]:
-    """One refutation theorem per candidate assignment: ``step_k_cex_j``.
+    """One witness theorem per candidate assignment: ``step_k_cex_j``.
 
     Also returns ``theorem name -> values`` so a proved theorem can be shown to the student
     as "Counterexample: a = 1/2, b = 2".
@@ -309,14 +502,13 @@ def build_counterexample_file(
         step = by_number.get(number)
         if step is None or step.kind != "claim":
             continue
-        context = _context(statement, steps, number)
-        for j, values in enumerate(assignments, start=1):
-            bound = bind_values(statement.binders, values)
-            if bound is None or not bound[0]:
+        for j, candidate in enumerate(assignments, start=1):
+            values = witness_values(statement.binders, candidate)
+            if not values:
                 continue
             name = f"step_{number}_cex_{j}"
-            builder.add(name, REFUTES, number, *_refutation(name, context, step.prop, bound[0]))
-            values_by_name[name] = bound[1]
+            builder.add(name, REFUTES, number, *witness_theorem(name, statement, steps, step, values))  # fmt: skip
+            values_by_name[name] = values
     return builder.build(), values_by_name
 
 
@@ -326,22 +518,36 @@ def build_shadow_file(
     """Random testing with Mathlib's ``plausible``, over ℚ instead of ℝ.
 
     Real numbers can't be computed with, so ``plausible`` can't test claims over ℝ; over ℚ
-    it can. Whatever it finds is only a *candidate*: it is re-checked over the original
-    types in the counterexample file, and only that Lean proof can mark a step wrong.
-    Returns None if no step can be tested (no variables, or ℝ-only functions like √).
+    it can. Definitions are ``let``s inside the statement, unfolded by ``dsimp only``:
+    if ``d`` were a separate ``∀ d, d = … →``, plausible would pick ``d`` at random and
+    almost never satisfy the equation. Hypotheses plausible can't decide (those with ∀ or
+    ∃) are left out. That is safe, because whatever it finds is only a *candidate*: it is
+    re-checked over the original types in the counterexample file, and only that Lean
+    proof can mark a step wrong. Returns None if no step can be tested.
     """
-    if not leading_variables(statement.binders):
+    variables = [g for g in binder_groups(statement.binders) if _is_variable_type(g[1])]
+    if not variables:
         return None
+    problem_hypotheses = [
+        (names, prop)
+        for names, prop in binder_groups(statement.binders)
+        if not _is_variable_type(prop) and not _UNDECIDABLE.search(prop)
+    ]
+    outer = " ".join(f"({' '.join(names)} : {type_})" for names, type_ in variables + problem_hypotheses)  # fmt: skip
+
     builder = _FileBuilder()
     for step in steps:
         if step.kind != "claim" or step.number not in numbers:
             continue
-        context = _context(statement, steps, step.number)
-        if _REAL_ONLY.search(context + step.prop):
+        scope = scope_of(steps, step.number)
+        lets = "".join(f"let {d.name} : {d.type} := {d.value}; " for d in scope.definitions)
+        inner = " ".join(f"({n} : {p})" for n, p in scope.hypotheses if not _UNDECIDABLE.search(p))  # fmt: skip
+        claim = f"∀ {outer}, {lets}{_for_all(inner, step.prop)}"
+        if _REAL_ONLY.search(claim):
             continue
-        claim = _for_all(context, step.prop).replace("ℝ", "ℚ")
         name = f"step_{step.number}_shadow"
-        builder.add(name, "shadow", step.number, f"theorem {name} : {claim}", ["plausible"], axioms=False)  # fmt: skip
+        proof = (["dsimp only"] if lets else []) + ["plausible"]
+        builder.add(name, "shadow", step.number, f"theorem {name} : {claim.replace('ℝ', 'ℚ')}", proof, axioms=False)  # fmt: skip
     return builder.build() if builder.declarations else None
 
 
@@ -349,7 +555,7 @@ def parse_counterexample(message: str, binders: str) -> dict[str, str]:
     """Read ``x := 3`` lines from a "Found a counter-example!" message (only our variables)."""
     if "counter-example" not in message.lower():
         return {}
-    wanted = {v.name for v in leading_variables(binders)}
+    wanted = {v.name for v in binder_variables(binders)}
     found = {m.group(1): m.group(2) for m in _COUNTEREXAMPLE_LINE.finditer(message)}
     values = {name: value for name, value in found.items() if name in wanted}
     return values if set(values) == wanted else {}
@@ -358,25 +564,6 @@ def parse_counterexample(message: str, binders: str) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 # Small pieces
 # ---------------------------------------------------------------------------
-
-
-def _context(
-    statement: FormalStatement, steps: list[FormalStep], step_number: int, claims: bool = True
-) -> str:
-    """Binders for step *step_number*: the problem's, every name defined up to and including
-    this step, and (if *claims*) every earlier claim as ``(s<k> : <prop>)``."""
-    parts = [statement.binders]
-    for step in steps:
-        if step.number > step_number:
-            break
-        parts.extend(_definition_binders(d) for d in step.defines)
-        if claims and step.kind == "claim" and step.number < step_number:
-            parts.append(f"(s{step.number} : {step.prop})")
-    return _join(*parts)
-
-
-def _definition_binders(d: Definition) -> str:
-    return f"({d.name} : {d.type}) ({d.name}_def : {d.name} = {d.value})"
 
 
 def _chain(steps: list[FormalStep]) -> list[str]:
@@ -399,19 +586,10 @@ def _theorem(name: str, context: str, prop: str) -> str:
 
 
 def _for_all(context: str, prop: str) -> str:
-    return f"∀ {context}, {prop}" if context else f"({prop})"
+    return f"∀ {context}, {prop}" if context else prop
 
 
 def _first(own_proof: str, tactics: tuple[str, ...]) -> str:
     """``first | (a; done) | (b; done) …``: try each proof until one closes the goal."""
     attempts = [t for t in (own_proof, *tactics) if t]
     return "first " + " ".join(f"| ({t}; done)" for t in attempts)
-
-
-def _refutation(name: str, context: str, prop: str, args: list[str]) -> tuple[str, list[str]]:
-    """Assume the claim for all values, plug in the counterexample, and derive False."""
-    tactics = ["intro h"]
-    if args:
-        tactics.append("specialize h " + " ".join(args))
-    tactics += ["revert h", _first("", REFUTE_TACTICS)]
-    return f"theorem {name} : ¬ {_for_all(context, prop)}", tactics

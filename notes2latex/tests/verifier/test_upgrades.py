@@ -9,21 +9,30 @@ from agent.config import AgentConfig
 from agent.utils.steps import Step
 from verifier.lean_runner import run_lean_files
 from verifier.lean_source import (
-    bind_values,
+    binder_hypotheses,
+    binder_variables,
     build_shadow_file,
     build_typecheck_file,
     build_verification_file,
-    leading_variables,
     parse_counterexample,
+    proof_tactics,
+    scope_of,
     square_hints,
+    witness_theorem,
+    witness_values,
 )
 from verifier.markdown_report import report_to_markdown, verdict_label
 from verifier.models import Definition, FormalStatement, FormalStep, Stage, Verdict
 from verifier.pipeline import LeanSettings, reverify_from, verify_solution
-from verifier.verdicts import whole_proof_verified
+from verifier.verdicts import judge_step, whole_proof_verified
 
 REAL = FormalStatement("(a b : ℝ) (ha : 0 < a) (hb : 0 < b)", "a ^ 2 + b ^ 2 ≥ 2 * a * b")
 INT = FormalStatement("(n : ℤ)", "Even (n ^ 2 + n)")
+# Shaped like ISL 2016 A1: three positive reals with a min condition, and a mean d.
+A1 = FormalStatement(
+    "(a b c : ℝ) (ha : 0 < a) (hb : 0 < b) (hc : 0 < c) (h : min (a * b) (min (b * c) (c * a)) ≥ 1)",  # fmt: skip
+    "(a ^ 2 + 1) * (b ^ 2 + 1) * (c ^ 2 + 1) ≤ (((a + b + c) / 3) ^ 2 + 1) ^ 3",
+)
 
 
 def _llm(*replies: dict) -> AsyncMock:
@@ -34,27 +43,265 @@ def _steps(count: int) -> list[Step]:
     return [Step(i, 1, f"step {i}") for i in range(1, count + 1)]
 
 
-class TestBinders:
-    def test_variables_come_before_the_first_hypothesis(self):
-        names = [(v.name, v.type) for v in leading_variables(REAL.binders)]
-        assert names == [("a", "ℝ"), ("b", "ℝ")]
-        nested = "(f : ℝ → ℝ) (x : ℝ) (h : f (x + 1) = (f x) ^ 2)"
-        assert [v.name for v in leading_variables(nested)] == ["f", "x"]
+def _theorem(source: str, name: str) -> str:
+    """The lines of one theorem in a generated file, up to its #print axioms line."""
+    start = source.index(f"theorem {name} ")
+    return source[start : source.index("#print axioms", start)]
 
-    def test_counterexample_values_are_typed_and_ordered(self):
-        args, used = bind_values(REAL.binders, {"b": "2", "a": "1/2", "c": "9"})
-        assert args == ["((1/2 : ℝ))", "((2 : ℝ))"]  # declaration order, extra names ignored
-        assert used == {"a": "1/2", "b": "2"}
+
+class TestBinders:
+    def test_variables_and_hypotheses(self):
+        assert [(v.name, v.type) for v in binder_variables(A1.binders)] == [
+            ("a", "ℝ"),
+            ("b", "ℝ"),
+            ("c", "ℝ"),
+        ]
+        assert [name for name, _ in binder_hypotheses(A1.binders)] == ["ha", "hb", "hc", "h"]
+        assert binder_hypotheses(A1.binders)[-1][1] == "min (a * b) (min (b * c) (c * a)) ≥ 1"
+        nested = "(f : ℝ → ℝ) (x : ℝ) (h : f (x + 1) = (f x) ^ 2)"
+        assert [v.name for v in binder_variables(nested)] == ["f", "x"]
+
+    def test_counterexample_values_are_kept_in_declaration_order(self):
+        used = witness_values(REAL.binders, {"b": "2", "a": "1/2", "c": "9"})
+        assert used == {"a": "1/2", "b": "2"}  # extra names ignored
+        assert list(used) == ["a", "b"]
 
     def test_unusable_counterexamples_are_refused(self):
-        assert bind_values(REAL.binders, {"a": "1"}) is None  # b is missing
+        assert witness_values(REAL.binders, {"a": "1"}) is None  # b is missing
         # Lean would round 1/2 down to 0 for an integer, and we'd show a value never tested
-        assert bind_values(INT.binders, {"n": "1/2"}) is None
+        assert witness_values(INT.binders, {"n": "1/2"}) is None
+        assert witness_values("(n : ℕ)", {"n": "-1"}) is None
 
     def test_square_hints_for_nlinarith(self):
-        hints = square_hints(REAL, [])
+        hints = square_hints(["a", "b"])
         assert "sq_nonneg (a - b)" in hints and "sq_nonneg (a + b)" in hints
-        assert square_hints(FormalStatement("(n : ℕ)", "0 ≤ n"), []) == ""  # ℕ: no hints
+        assert square_hints([]) == ""
+
+
+class TestWitnessTheorem:
+    """Bug 1: a counterexample is checked AT the witness, not by plugging into a ∀."""
+
+    STEPS = [
+        FormalStep(1, "claim", "a * b ≥ 1"),
+        FormalStep(
+            2,
+            "claim",
+            "∀ x y : ℝ, x ^ 2 + y ^ 2 ≥ 2 * x * y",
+            proof="intro x y; nlinarith [sq_nonneg (x - y)]",
+        ),  # fmt: skip
+        FormalStep(
+            3, "claim", "d ^ 2 + 1 ≥ 2", defines=[Definition("d", "ℝ", "(a + b + c) / 3")]
+        ),  # fmt: skip
+    ]
+
+    def test_values_and_definitions_are_lets_and_every_hypothesis_is_proved(self):
+        values = {"a": "1/2", "b": "2", "c": "2"}
+        header, proof = witness_theorem("step_3_cex_1", A1, self.STEPS, self.STEPS[2], values)
+        lines = header.split("\n")
+        assert lines[0] == "theorem step_3_cex_1 :"
+        assert lines[1:5] == [
+            "    let a : ℝ := 1/2",
+            "    let b : ℝ := 2",
+            "    let c : ℝ := 2",
+            "    let d : ℝ := (a + b + c) / 3",
+        ]
+        # The statement: every hypothesis and earlier claim holds, and the step fails.
+        assert lines[5] == (
+            "    (0 < a) ∧ (0 < b) ∧ (0 < c) ∧ (min (a * b) (min (b * c) (c * a)) ≥ 1)"
+            " ∧ (a * b ≥ 1) ∧ (∀ x y : ℝ, x ^ 2 + y ^ 2 ≥ 2 * x * y) ∧ ¬ (d ^ 2 + 1 ≥ 2)"
+        )
+        assert "∀ (a b c" not in header and "specialize" not in "\n".join(proof)
+        assert proof[0] == "dsimp only"  # unfolds the lets
+        assert proof[1] == "refine ⟨" + ", ".join(["?_"] * 7) + "⟩"
+        bullets = [line for line in proof if line.startswith("· -- ")]
+        assert bullets == [
+            "· -- ha : 0 < a",
+            "· -- hb : 0 < b",
+            "· -- hc : 0 < c",
+            "· -- h : min (a * b) (min (b * c) (c * a)) ≥ 1",
+            "· -- s1 : a * b ≥ 1",
+            "· -- s2 : ∀ x y : ℝ, x ^ 2 + y ^ 2 ≥ 2 * x * y",
+            "· -- the step fails here",
+        ]
+        min_proof = proof[proof.index("· -- h : min (a * b) (min (b * c) (c * a)) ≥ 1") + 1]
+        assert "(norm_num [min_def, max_def]; done)" in min_proof
+        lemma_proof = proof[proof.index("· -- s2 : ∀ x y : ℝ, x ^ 2 + y ^ 2 ≥ 2 * x * y") + 1]
+        assert lemma_proof.startswith("  first | (intro x y; nlinarith [sq_nonneg (x - y)]; done)")
+        assert "(intro x y; intros; nlinarith [sq_nonneg (x), sq_nonneg (y)" in lemma_proof
+
+    def test_counterexample_file_uses_witness_theorems(self):
+        from verifier.lean_source import build_counterexample_file
+
+        lean_file, values = build_counterexample_file(
+            A1, self.STEPS, {3: [{"a": "1/2", "b": "2", "c": "2"}, {"a": "1"}]}
+        )
+        assert [d.name for d in lean_file.declarations] == ["step_3_cex_1"]  # 2nd incomplete
+        assert values == {"step_3_cex_1": {"a": "1/2", "b": "2", "c": "2"}}
+        declaration = lean_file.declarations[0]
+        lines = lean_file.source.split("\n")
+        assert lines[declaration.header_line - 1] == "theorem step_3_cex_1 :"
+        assert lines[declaration.last_line - 1] == "#print axioms step_3_cex_1"
+
+    def test_closed_claims_are_refuted_without_values(self):
+        statement = FormalStatement("", "2 + 2 = 4")
+        steps = [FormalStep(1, "claim", "2 + 2 = 5")]
+        source = build_verification_file(statement, steps).source
+        assert "theorem step_1_refuted :\n    ¬ (2 + 2 = 5) :=" in source
+
+    def test_no_refutation_without_a_counterexample(self):
+        source = build_verification_file(A1, [FormalStep(1, "claim", "a ≤ b")]).source
+        assert "step_1_refuted" not in source  # nothing to plug in: left to the falsifier
+
+
+class TestWlog:
+    """Bug 2: WLOG assumptions become hypotheses of every later step."""
+
+    STEPS = [
+        FormalStep(1, "wlog", note="WLOG", assumes=["a ≤ b", "b ≤ c"]),
+        FormalStep(2, "claim", "a ≤ c"),
+        FormalStep(3, "claim", "min a (min b c) = a"),
+    ]
+
+    def test_assumptions_reach_later_steps(self):
+        source = build_verification_file(A1, self.STEPS).source
+        assert "(wlog1 : a ≤ b) (wlog2 : b ≤ c) : a ≤ c" in _theorem(source, "step_2")
+        assert "(wlog1 : a ≤ b) (wlog2 : b ≤ c) (s2 : a ≤ c) : min a (min b c) = a" in _theorem(source, "step_3")  # fmt: skip
+        assert "(wlog1 : a ≤ b) (wlog2 : b ≤ c) (s2 : a ≤ c) (s3 : min a (min b c) = a)" in _theorem(source, "conclusion")  # fmt: skip
+        # Nothing proves the assumption, so the full theorem is not assembled.
+        assert not any(line.startswith("theorem problem") for line in source.splitlines())
+        assert "not assembled" in source
+
+    def test_a_backwards_order_is_caught_by_a_witness(self):
+        steps = [*self.STEPS[:1], FormalStep(2, "claim", "c ≤ a")]  # wrong for a ≤ b ≤ c
+        header, _ = witness_theorem("step_2_cex_1", A1, steps, steps[1], {"a": "1", "b": "2", "c": "3"})  # fmt: skip
+        assert "(a ≤ b) ∧ (b ≤ c) ∧ ¬ (c ≤ a)" in header  # the witness must respect the order
+
+    def test_typecheck_checks_the_assumptions(self):
+        source = build_typecheck_file(A1, self.STEPS).source
+        assert "theorem typecheck_1 " in source and "(wlog2 : b ≤ c) : True" in source
+
+    def test_wlog_step_verdict_and_whole_proof(self):
+        report = judge_step(self.STEPS[0], {}, False)
+        assert report.verdict == Verdict.UNDECIDED
+        assert "Assumed without proof: a ≤ b, b ≤ c" in report.feedback
+        assert report.assumes == ["a ≤ b", "b ≤ c"]
+        from verifier.models import StepReport
+        from verifier.verdicts import all_steps_proved
+
+        reports = [report, StepReport(2, Verdict.VERIFIED, ""), StepReport(3, Verdict.VERIFIED, "")]
+        done = StepReport(0, Verdict.VERIFIED, "")
+        assert all_steps_proved(self.STEPS, reports, done)
+        assert not whole_proof_verified(self.STEPS, reports, done)  # the WLOG is unproved
+
+    async def test_pipeline_reports_verified_assuming(self, fake_lean, tmp_path, monkeypatch):
+        monkeypatch.setenv("FAKE_LEAN_PROVED", "step_2,conclusion")
+        llm = _llm(
+            {
+                "steps": [
+                    {"kind": "wlog", "assumes": ["a ≤ b"], "note": "WLOG"},
+                    {"kind": "claim", "prop": "a ≤ b + 1"},
+                ]
+            },  # fmt: skip
+        )
+        with patch("verifier.formalize.acompletion", llm):
+            report = await verify_solution(
+                REAL, _steps(2), AgentConfig(), _lean(fake_lean, tmp_path)
+            )
+        assert report.assumptions == ["a ≤ b"]
+        assert report.verified_assuming and not report.proof_verified
+        verify = (tmp_path / "lean" / "verify.lean").read_text(encoding="utf-8")
+        assert "(wlog1 : a ≤ b) : a ≤ b + 1" in verify
+
+
+class TestScopedTactics:
+    """Bug 4: hints and helper tactics only mention what the step can see."""
+
+    STEPS = [
+        FormalStep(1, "claim", "a * b ≥ 1"),
+        FormalStep(2, "claim", "∀ x y : ℝ, x ^ 2 + y ^ 2 ≥ 2 * x * y"),
+        FormalStep(3, "claim", "a + b + c > 0"),
+        FormalStep(
+            4, "claim", "d ^ 2 + 1 ≥ 1", defines=[Definition("d", "ℝ", "(a + b + c) / 3")]
+        ),  # fmt: skip
+    ]
+
+    def test_sq_nonneg_only_for_names_in_scope(self):
+        source = build_verification_file(A1, self.STEPS).source
+        step_3 = _theorem(source, "step_3")
+        assert "sq_nonneg (a - b)" in step_3
+        assert "(d)" not in step_3 and "- d" not in step_3  # d is only defined in step 4
+        assert "sq_nonneg (d)" in _theorem(source, "step_4")
+        assert "sq_nonneg (d)" in _theorem(source, "conclusion")
+
+    def test_min_hypotheses_are_unfolded(self):
+        tactics = proof_tactics(A1, scope_of(self.STEPS, 3), "a + b + c > 0")
+        assert any(t.startswith("(simp only [ge_iff_le, gt_iff_lt, le_min_iff") and "casesm* _ ∧ _" in t for t in tactics)  # fmt: skip
+        assert not any("le_min_iff" in t for t in proof_tactics(REAL, scope_of([], 1), "a > 0"))
+
+    def test_definitions_are_folded_before_expanding(self):
+        tactics = proof_tactics(A1, scope_of(self.STEPS, 4), "d ^ 2 + 1 ≥ 1")
+        fold = "(try rw [← d_def]); "
+        folded = [i for i, t in enumerate(tactics) if t.startswith("(" + fold)]
+        expanded = [i for i, t in enumerate(tactics) if t.startswith("(subst_vars; nlinarith")]
+        assert folded and expanded and max(folded) < min(expanded)  # fold first, expand last
+
+    def test_earlier_universal_claims_are_instantiated(self):
+        tactics = proof_tactics(A1, scope_of(self.STEPS, 3), "a + b + c > 0")
+        haves = "(try have inst1 := s2 a b); (try have inst2 := s2 a c); "
+        assert any(t.startswith("(" + haves) and t.endswith("linarith)") for t in tactics)
+
+    def test_lemma_premises_come_from_earlier_steps(self):
+        lemma = "∀ x y : ℝ, x * y ≥ 1 → (x ^ 2 + 1) * (y ^ 2 + 1) ≤ (((x + y) / 2) ^ 2 + 1) ^ 2"
+        steps = [
+            FormalStep(1, "claim", lemma),
+            FormalStep(
+                2, "claim", "c * d ≥ 1", defines=[Definition("d", "ℝ", "(a + b + c) / 3")]
+            ),  # fmt: skip
+            FormalStep(3, "claim", "(c ^ 2 + 1) * (d ^ 2 + 1) ≤ (((c + d) / 2) ^ 2 + 1) ^ 2"),
+        ]
+        from verifier.lean_source import lemma_instances
+
+        instances = lemma_instances(A1, scope_of(steps, 3))
+        assert "s1 c d (by assumption)" in instances  # d is in scope, premise from s2
+        assert len(instances) == 12  # every ordered pair of a, b, c, d
+        tactics = proof_tactics(A1, scope_of(steps, 3), steps[2].prop)
+        assert any("(try have inst12 := s1 d c (by assumption))" in t for t in tactics)
+
+
+class TestShadowCheck:
+    def test_reals_are_tested_as_rationals(self):
+        steps = [FormalStep(1, "claim", "a + b ≥ 3")]
+        source = build_shadow_file(REAL, steps, {1}).source
+        assert "theorem step_1_shadow : ∀ (a b : ℚ) (ha : 0 < a) (hb : 0 < b), a + b ≥ 3" in source
+        assert "plausible" in source and "dsimp only" not in source
+
+    def test_definitions_are_lets_not_random_variables(self):
+        """Bug 3: plausible must not pick d at random and then require d = (a + b + c) / 3."""
+        steps = [
+            FormalStep(1, "wlog", assumes=["a ≤ b"]),
+            FormalStep(2, "claim", "∀ x y : ℝ, x * y ≤ x ^ 2 + y ^ 2"),
+            FormalStep(3, "claim", "d ≤ c", defines=[Definition("d", "ℝ", "(a + b + c) / 3")]),
+        ]
+        source = build_shadow_file(A1, steps, {3}).source
+        theorem = source[source.index("theorem step_3_shadow") :]
+        assert theorem.startswith(
+            "theorem step_3_shadow : ∀ (a b c : ℚ) (ha : 0 < a) (hb : 0 < b) (hc : 0 < c)"
+            " (h : min (a * b) (min (b * c) (c * a)) ≥ 1),"
+            " let d : ℚ := (a + b + c) / 3; ∀ (wlog1 : a ≤ b), d ≤ c :="
+        )
+        assert "(d : ℚ)" not in theorem and "d_def" not in theorem
+        assert "s2" not in theorem  # a ∀-hypothesis can't be tested, so it is left out
+        assert "    dsimp only\n    plausible" in theorem
+
+    def test_real_only_functions_are_skipped(self):
+        steps = [FormalStep(1, "claim", "Real.sqrt (a * b) ≤ a")]
+        assert build_shadow_file(REAL, steps, {1}) is None
+
+    def test_reading_plausible_output(self):
+        message = "===================\nFound a counter-example!\na := 1/2\nb := 2\n(3 shrinks)"
+        assert parse_counterexample(message, REAL.binders) == {"a": "1/2", "b": "2"}
+        assert parse_counterexample("Unable to find a counter-example", REAL.binders) == {}
+        assert parse_counterexample("Found a counter-example!\na := 1", REAL.binders) == {}
 
 
 class TestDefinitions:
@@ -75,24 +322,6 @@ class TestDefinitions:
         assert [d.name for d in lean_file.declarations] == ["typecheck_1", "typecheck_2"]
         assert "(s1 :" not in lean_file.source  # a bad claim can't spoil later steps
         assert "(d_def : d = a - b) : a ^ 2" in lean_file.source
-
-
-class TestShadowCheck:
-    def test_reals_are_tested_as_rationals(self):
-        steps = [FormalStep(1, "claim", "a + b ≥ 3")]
-        source = build_shadow_file(REAL, steps, {1}).source
-        assert "theorem step_1_shadow : ∀ (a b : ℚ) (ha : 0 < a) (hb : 0 < b), a + b ≥ 3" in source
-        assert "plausible" in source
-
-    def test_real_only_functions_are_skipped(self):
-        steps = [FormalStep(1, "claim", "Real.sqrt (a * b) ≤ a")]
-        assert build_shadow_file(REAL, steps, {1}) is None
-
-    def test_reading_plausible_output(self):
-        message = "===================\nFound a counter-example!\na := 1/2\nb := 2\n(3 shrinks)"
-        assert parse_counterexample(message, REAL.binders) == {"a": "1/2", "b": "2"}
-        assert parse_counterexample("Unable to find a counter-example", REAL.binders) == {}
-        assert parse_counterexample("Found a counter-example!\na := 1", REAL.binders) == {}
 
 
 class TestWholeProof:
@@ -173,7 +402,7 @@ class TestCounterexamples:
         assert step.verdict == Verdict.ERROR_FOUND
         assert step.counterexample == {"a": "1/2", "b": "1"}
         lean_file = (tmp_path / "lean" / "counterexamples.lean").read_text(encoding="utf-8")
-        assert "specialize h ((1/2 : ℝ)) ((1 : ℝ))" in lean_file
+        assert "    let a : ℝ := 1/2\n    let b : ℝ := 1\n" in lean_file
 
     async def test_unconfirmed_candidates_change_nothing(self, fake_lean, tmp_path, monkeypatch):
         llm = _llm(
@@ -296,6 +525,28 @@ class TestMarkdown:
         assert "- **Step 2:** n = 0" in text
         assert "Lean found an error in step 2." in text
         assert verdict_label("ERROR_FOUND", {}) == "False"
+
+    def test_report_under_a_wlog_assumption(self):
+        report = {
+            "statement": {"binders": "(a b : ℝ)", "goal": "a ≤ b + 1"},
+            "steps": [
+                {
+                    "number": 1,
+                    "verdict": "UNDECIDED",
+                    "feedback": "Assumed.",
+                    "lean": "a ≤ b",
+                    "assumes": ["a ≤ b"],
+                },  # fmt: skip
+                {"number": 2, "verdict": "VERIFIED", "feedback": "Proved.", "lean": "a ≤ b + 1"},
+            ],
+            "conclusion": {"number": 0, "verdict": "VERIFIED", "feedback": "Reached."},
+            "proof_verified": False,
+            "assumptions": ["a ≤ b"],
+            "verified_assuming": True,
+        }
+        text = report_to_markdown(report, _steps(2), "Prove it.", "job2")
+        assert "| 1 | Assumed (WLOG) |" in text
+        assert "Lean verified every step, assuming a ≤ b" in text
 
 
 def _lean(project, tmp_path) -> LeanSettings:

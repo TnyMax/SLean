@@ -65,6 +65,7 @@ class FormalStep:
 
     number: int
     # "claim": something Lean can check; "note": nothing to check (heading, case label…);
+    # "wlog": an assumption made without proof ("without loss of generality, a ≤ b ≤ c");
     # "failed": a claim we could not turn into valid Lean (so it can never count as checked)
     kind: str
     prop: str = ""  # Lean proposition, for claims
@@ -72,6 +73,9 @@ class FormalStep:
     counterexample: dict[str, str] = field(default_factory=dict)  # variable -> value
     note: str = ""  # why a step is a note, or why its translation failed
     defines: list[Definition] = field(default_factory=list)  # names this step introduces
+    # Propositions assumed from this step on (WLOG), e.g. ["a ≤ b", "b ≤ c"]. Later steps get
+    # them as hypotheses wlog1, wlog2, … so they really depend on the order assumed.
+    assumes: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -81,6 +85,7 @@ class StepReport:
     feedback: str
     lean: str = ""  # the Lean proposition that was checked
     counterexample: dict[str, str] = field(default_factory=dict)  # values Lean checked
+    assumes: list[str] = field(default_factory=list)  # WLOG assumptions this step makes
 
 
 @dataclass
@@ -88,9 +93,12 @@ class Report:
     statement: FormalStatement
     steps: list[StepReport]
     conclusion: StepReport  # do the steps reach the official statement?
-    proof_verified: bool  # every claim and the conclusion were proved by Lean
+    proof_verified: bool  # every claim and the conclusion were proved, with no assumptions
     lean_source: str  # a standalone .lean file reproducing the whole check
     formal_steps: list[FormalStep] = field(default_factory=list)  # reused by "re-verify"
+    assumptions: list[str] = field(default_factory=list)  # WLOG assumptions, never proved
+    # Every claim and the conclusion were proved, but only under the assumptions above
+    verified_assuming: bool = False
 
 
 def save_statement(path: Path, check: StatementCheck) -> None:
@@ -123,6 +131,7 @@ def step_report_from_dict(data: dict) -> StepReport:
         feedback=data["feedback"],
         lean=data.get("lean", ""),
         counterexample=data.get("counterexample") or {},
+        assumes=data.get("assumes") or [],
     )
 
 
