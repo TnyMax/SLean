@@ -93,10 +93,14 @@ const showValues = (values: Record<string, string>) =>
 
 function VerdictBadge({ verdict }: { verdict: StepVerdict }) {
   const { label, className, Icon } = VERDICTS[verdict.verdict];
+  const assumption =
+    verdict.verdict === "UNDECIDED" && (verdict.assumes?.length ?? 0) > 0;
   const shown =
     verdict.verdict === "ERROR_FOUND" && !hasValues(verdict.counterexample)
       ? "False"
-      : label;
+      : assumption
+        ? "Assumed (WLOG)"
+        : label;
   return (
     <Badge variant="outline" className={className}>
       <Icon className="mr-1 h-3 w-3" />
@@ -371,6 +375,15 @@ function OverallResult({ report }: { report: VerificationReport }) {
     return (
       <p className="text-green-700 font-medium">
         Lean verified the whole proof.
+      </p>
+    );
+  }
+  if (report.verified_assuming) {
+    return (
+      <p className="text-green-700 font-medium">
+        Lean verified every step, assuming{" "}
+        <code className="font-mono">{report.assumptions?.join(", ")}</code>. The
+        WLOG step itself was not checked.
       </p>
     );
   }

@@ -18,4 +18,6 @@ The user message is a JSON object: for each step, the student's LaTeX (`latex`),
 
 Return only a JSON object, with no markdown fences, and one entry per step you were given, in the same format as the original translations:
 
-{"steps": [{"number": 2, "kind": "claim", "defines": [], "prop": "((n : ℤ) : ℝ) ^ 2 ≥ 0", "proof": "positivity", "counterexample": null}]}
+{"steps": [{"number": 2, "kind": "claim", "defines": [], "assumes": [], "prop": "((n : ℤ) : ℝ) ^ 2 ≥ 0", "proof": "positivity", "counterexample": null}]}
+
+A WLOG step keeps `"kind": "wlog"` and its `"assumes"` list; fix only the Lean of each assumption.

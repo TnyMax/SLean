@@ -80,6 +80,16 @@ def judge_step(
         return StepReport(
             step.number, Verdict.UNDECIDED, f"Could not translate this step into Lean: {step.note}"
         )
+    if step.kind == "wlog":
+        assumed = ", ".join(step.assumes)
+        return StepReport(
+            step.number,
+            Verdict.UNDECIDED,
+            f"Assumed without proof: {assumed}. Later steps use this as a hypothesis; "
+            "Lean did not check that it loses no generality.",
+            " ∧ ".join(step.assumes),
+            assumes=step.assumes,
+        )
     if step.kind != "claim":
         return StepReport(step.number, Verdict.UNDECIDED, f"Nothing to check: {step.note}")
 
@@ -94,8 +104,13 @@ def judge_step(
             step.prop,
         )
     if follows and follows.proved:
+        under = f" (assuming {', '.join(step.assumes)})" if step.assumes else ""
         return StepReport(
-            step.number, Verdict.VERIFIED, f"Lean proved this from {earlier}.", step.prop
+            step.number,
+            Verdict.VERIFIED,
+            f"Lean proved this from {earlier}{under}.",
+            step.prop,
+            assumes=step.assumes,
         )
     if refutation := _proved_refutation(step.number, outcomes):
         counterexample = (values or {}).get(refutation, {})  # shown separately in the UI
@@ -124,10 +139,10 @@ def judge_conclusion(outcomes: dict[str, Outcome]) -> StepReport:
     )
 
 
-def whole_proof_verified(
+def all_steps_proved(
     steps: list[FormalStep], reports: list[StepReport], conclusion: StepReport
 ) -> bool:
-    """True only if every step that says something was proved, and so was the conclusion.
+    """True if every claim was proved and so was the conclusion (WLOG steps aside).
 
     Together these are a complete proof: each claim follows from the earlier ones, and the
     goal follows from all of them. A step whose translation failed counts against it,
@@ -140,6 +155,13 @@ def whole_proof_verified(
         if step.kind == "claim" and by_number[step.number].verdict != Verdict.VERIFIED:
             return False
     return conclusion.verdict == Verdict.VERIFIED
+
+
+def whole_proof_verified(
+    steps: list[FormalStep], reports: list[StepReport], conclusion: StepReport
+) -> bool:
+    """All steps proved and nothing assumed: the student's proof is complete."""
+    return all_steps_proved(steps, reports, conclusion) and not any(s.assumes for s in steps)
 
 
 def _proved_refutation(number: int, outcomes: dict[str, Outcome]) -> str | None:

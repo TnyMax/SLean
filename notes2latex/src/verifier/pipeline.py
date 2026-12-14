@@ -35,13 +35,13 @@ from verifier.lean_source import (
     PROBLEM,
     REFUTES,
     UnsafeLeanError,
-    bind_values,
     build_counterexample_file,
     build_shadow_file,
     build_statement_check,
     build_typecheck_file,
     build_verification_file,
     check_statement,
+    witness_values,
 )
 from verifier.models import (
     FormalStatement,
@@ -56,6 +56,7 @@ from verifier.models import (
 )
 from verifier.verdicts import (
     Outcome,
+    all_steps_proved,
     judge_conclusion,
     judge_step,
     read_outcomes,
@@ -208,6 +209,7 @@ async def _verify(
     step_reports = [*earlier_reports, *(reports[n] for n in sorted(numbers))]
     conclusion = judge_conclusion(outcomes)
     problem = outcomes.get("problem")
+    assumptions = [prop for f in formal for prop in f.assumes]
     return Report(
         statement=statement,
         steps=step_reports,
@@ -216,6 +218,8 @@ async def _verify(
         and (problem is None or problem.proved),
         lean_source=build_verification_file(statement, formal).source,
         formal_steps=formal,
+        assumptions=assumptions,
+        verified_assuming=bool(assumptions) and all_steps_proved(formal, step_reports, conclusion),
     )
 
 
@@ -306,9 +310,8 @@ def _initial_counterexamples(
     values = {}
     for f in formal:
         if f.kind == "claim" and f.counterexample:
-            bound = bind_values(statement.binders, f.counterexample)
-            if bound:
-                values[f"step_{f.number}_refuted"] = bound[1]
+            if used := witness_values(statement.binders, f.counterexample):
+                values[f"step_{f.number}_refuted"] = used
     return values
 
 

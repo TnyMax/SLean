@@ -97,6 +97,7 @@ export interface StepVerdict {
   feedback: string;
   lean: string;
   counterexample?: Record<string, string>; // values Lean checked, for ERROR_FOUND
+  assumes?: string[]; // WLOG assumptions this step makes (not proved)
 }
 
 /** What the verifier is doing with a step right now. */
@@ -112,4 +113,6 @@ export interface VerificationReport {
   conclusion: StepVerdict;
   proof_verified: boolean;
   lean_source: string;
+  assumptions?: string[]; // WLOG assumptions made anywhere in the solution
+  verified_assuming?: boolean; // every step proved, but only under those assumptions
 }

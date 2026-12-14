@@ -101,6 +101,7 @@ class StepVerdictModel(BaseModel):
     feedback: str
     lean: str
     counterexample: dict[str, str] = {}  # values Lean checked, for ERROR_FOUND
+    assumes: list[str] = []  # WLOG assumptions this step makes (not proved)
 
 
 class ReportResponse(BaseModel):
@@ -109,6 +110,8 @@ class ReportResponse(BaseModel):
     conclusion: StepVerdictModel
     proof_verified: bool
     lean_source: str
+    assumptions: list[str] = []  # WLOG assumptions made anywhere in the solution
+    verified_assuming: bool = False  # every step proved, but only under those assumptions
 
 
 class ProgressResponse(BaseModel):
