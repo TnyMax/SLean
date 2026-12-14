@@ -16,3 +16,8 @@ rev = "v4.36.0"
 
 [[lean_lib]]
 name = "LeanVerifier"
+
+[[require]]
+name = "REPL"
+git = "https://github.com/leanprover-community/repl"
+rev = "v4.36.0"
