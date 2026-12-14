@@ -3,9 +3,8 @@
 ``lake env`` puts the project's Mathlib on Lean's search path, and ``--json`` makes Lean
 print one JSON object per message, so we never parse human-readable error text.
 
-Several files can be checked at once (``run_lean_files``). Each run is a separate Lean
-process that loads Mathlib, so we cap how many run together: by default half the CPU
-cores, at most 4, because each process also needs a few GB of memory.
+The default backend reuses a Mathlib environment per worker. Machines with
+less than 24 GiB of RAM default to one worker. CLI mode starts Lean per file.
 
 Windows notes: elan installs ``lake.exe`` in ``%USERPROFILE%\\.elan\\bin``, which a server
 started from an IDE often lacks on its PATH, so we add it ourselves. Lean prints UTF-8
@@ -14,12 +13,19 @@ started from an IDE often lacks on its PATH, so we add it ourselves. Lean prints
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import signal
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
+
+from core.config import get_settings
+from verifier.timings import record
+
+logger = logging.getLogger(__name__)
 
 
 class LeanUnavailableError(RuntimeError):
@@ -40,7 +46,23 @@ class LeanRun:
     output: str  # raw stdout + stderr, kept for debugging
 
 
+def _memory_bytes() -> int:
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            kib = ctypes.c_ulonglong()
+            if ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory(ctypes.byref(kib)):
+                return kib.value * 1024
+            return 0
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        return 0
+
+
 def default_workers() -> int:
+    if _memory_bytes() < 24 * 1024**3:
+        return 1
     """How many Lean processes to run at once if the settings don't say."""
     return max(1, min(4, (os.cpu_count() or 2) // 2))
 
@@ -85,12 +107,33 @@ async def run_lean(source: str, file_path: Path, project_dir: Path, timeout: flo
 
     file_path.parent.mkdir(parents=True, exist_ok=True)
     file_path.write_text(source, encoding="utf-8")
-    command = [lake, "env", "lean", "--json", str(file_path.resolve())]
+    settings = get_settings()
+    if settings.lean_backend == "repl" and source.startswith("import Mathlib\n"):
+        from verifier import lean_repl
 
-    # A plain thread instead of asyncio subprocesses, which some Windows event loops lack.
-    stdout, stderr, returncode, timed_out = await asyncio.to_thread(
-        _run, command, project_dir, env, timeout
-    )
+        if lean_repl.binary(project_dir).is_file():
+            body = source.split("\n", 1)[1]
+            return await lean_repl.run(
+                body,
+                file_path,
+                project_dir,
+                lake,
+                env,
+                timeout,
+                settings.lean_workers or default_workers(),
+            )
+        logger.warning(
+            "Lean REPL missing in %s. Falling back to CLI. Run lake build repl.", project_dir
+        )
+
+    command = [lake, "env", "lean", "--json", str(file_path.resolve())]
+    start = perf_counter()
+    try:
+        stdout, stderr, returncode, timed_out = await asyncio.to_thread(
+            _run, command, project_dir, env, timeout
+        )
+    finally:
+        record(file_path.parent.parent, "cli", file_path.name, start, True)
     messages = parse_messages(stdout)
     output = stdout + stderr
 
