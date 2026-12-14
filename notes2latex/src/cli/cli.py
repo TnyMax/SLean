@@ -14,8 +14,9 @@ from agent.graph import run_pipeline
 from core.config import Settings
 
 app = typer.Typer(
-    name="notes2latex",
-    help="Convert handwritten math notes to compiled LaTeX.",
+    name="slean",
+    help="SLean: check olympiad solutions step by step with Lean 4. "
+    "Run `slean serve` for the web app (`notes2latex` still works as an alias).",
     add_completion=False,
 )
 console = Console()
@@ -44,7 +45,7 @@ def convert(
         typer.Option("--dpi", help="DPI for PDF rendering"),
     ] = None,
 ) -> None:
-    """Convert handwritten math notes (images/PDFs) to compiled LaTeX."""
+    """Transcribe a handwritten solution (images/PDFs) into compiled LaTeX, without the web UI."""
     overrides = {
         k: v
         for k, v in {
@@ -94,10 +95,10 @@ def serve(
         typer.Option("--port", "-p", help="Bind port"),
     ] = 8000,
 ) -> None:
-    """Start the web UI server."""
+    """Start the SLean web app."""
     import uvicorn
 
-    console.print(f"[bold blue]Starting server[/] on [cyan]{host}:{port}[/]")
+    console.print(f"[bold blue]Starting SLean[/] on [cyan]http://{host}:{port}[/]")
     uvicorn.run("app:app", host=host, port=port)
 
 
@@ -106,4 +107,5 @@ def version() -> None:
     """Show version."""
     from importlib.metadata import version as get_version
 
-    console.print(f"notes2latex {get_version('notes2latex')}")
+    # The Python package keeps its original name, so existing installs keep working.
+    console.print(f"SLean {get_version('notes2latex')}")

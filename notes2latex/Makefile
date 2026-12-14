@@ -11,7 +11,7 @@ dev: ## Run backend and frontend dev servers
 	trap 'kill 0' EXIT; $(MAKE) dev-backend & $(MAKE) dev-frontend & wait
 
 dev-backend: ## Run backend dev server
-	uv run notes2latex serve
+	uv run slean serve
 
 dev-frontend: ## Run frontend dev server
 	cd frontend && npm run dev
