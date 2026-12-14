@@ -63,3 +63,60 @@ def fake_lean(tmp_path, monkeypatch) -> Path:
     project.mkdir()
     (project / "lakefile.toml").write_text('name = "lean_verifier"\n', encoding="utf-8")
     return project
+
+
+FAKE_REPL = r"""
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+proved = os.getenv("FAKE_LEAN_PROVED", "").split(",")
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    request = json.loads(line)
+    cmd = request["cmd"]
+    if cmd == "import Mathlib":
+        with Path("imports.txt").open("a") as log:
+            log.write("loaded\n")
+        print('{"env": 7}', flush=True)
+        print(flush=True)
+        continue
+    assert request["env"] == 7 and "import Mathlib" not in cmd
+    if "CRASH" in cmd:
+        sys.exit(1)
+    if "SLOW" in cmd:
+        time.sleep(20)
+    messages = []
+    for number, text in enumerate(cmd.splitlines(), 1):
+        if text.startswith("theorem") and "BAD" in text:
+            messages.append(dict(severity="error", pos=dict(line=number), data="type mismatch (fake)"))
+        if match := re.match(r"#print axioms (\w+)", text):
+            name = match[1]
+            axioms = "propext, Classical.choice, Quot.sound" if name in proved else "propext, sorryAx"
+            messages.append(dict(severity="info", pos=dict(line=number),
+                                 data=f"'{name}' depends on axioms: [{axioms}]"))
+    print(json.dumps(dict(env=8, messages=messages), indent=2), flush=True)
+    print(flush=True)
+"""
+
+
+@pytest.fixture
+def fake_repl(fake_lean):
+    """Let fake lake dispatch to an interactive Python process for lake env repl."""
+    from verifier.lean_repl import binary
+
+    exe = binary(fake_lean)
+    exe.parent.mkdir(parents=True)
+    exe.write_text(FAKE_REPL, encoding="utf-8")
+    lake = Path(os.environ["ELAN_HOME"]) / "bin" / "lake"
+    script = lake.read_text(encoding="utf-8").replace(
+        "path = sys.argv[-1]",
+        "if len(sys.argv) == 3: os.execv(sys.executable, [sys.executable, sys.argv[-1]])\n"
+        "path = sys.argv[-1]",
+    )
+    lake.write_text(script, encoding="utf-8")
+    return fake_lean
