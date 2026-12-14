@@ -711,7 +711,7 @@ export function JobPage() {
             onStatusChange={setStatus}
           />
         )}
-      {/* Older notes2latex jobs have no Lean report: show the original result view */}
+      {/* Jobs from before the Lean stage have no report: show the original result view */}
       {status === "completed" && job && !job.has_report && (
         <ResultView job={job} />
       )}

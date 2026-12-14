@@ -100,6 +100,7 @@ class StepVerdictModel(BaseModel):
     verdict: str  # VERIFIED | ERROR_FOUND | UNDECIDED
     feedback: str
     lean: str
+    counterexample: dict[str, str] = {}  # values Lean checked, for ERROR_FOUND
 
 
 class ReportResponse(BaseModel):
@@ -108,3 +109,17 @@ class ReportResponse(BaseModel):
     conclusion: StepVerdictModel
     proof_verified: bool
     lean_source: str
+
+
+class ProgressResponse(BaseModel):
+    """Live stage of each step while Lean is verifying (keys are step numbers)."""
+
+    stages: dict[int, str]  # formalizing | proving | counterexamples | done
+
+
+class ReverifyRequest(BaseModel):
+    """Edit one step after verification and check it and the steps after it again."""
+
+    from_step: int
+    latex: str
+    config: ConvertRequest = ConvertRequest()
