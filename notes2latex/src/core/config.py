@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -53,8 +54,9 @@ class Settings(BaseSettings):
     # Lean verification (env: NOTES2LATEX_LEAN_PROJECT_DIR, NOTES2LATEX_LEAN_TIMEOUT)
     # Lake project with Mathlib; found automatically unless set (see LEAN_PROJECT_CANDIDATES)
     lean_project_dir: Path | None = Field(default=None, validate_default=True)
+    lean_backend: Literal["repl", "cli"] = "repl"
     lean_timeout: int = 900  # seconds for one `lake env lean` run
-    lean_workers: int = 0  # Lean processes at once; 0 = automatic (half the CPU cores, max 4)
+    lean_workers: int = 0  # Lean processes at once; 0 = automatic (1 under 24 GiB)
 
     @field_validator("lean_project_dir")
     @classmethod
