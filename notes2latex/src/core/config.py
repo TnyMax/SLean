@@ -33,8 +33,6 @@ class Settings(BaseSettings):
 
     # LLM settings
     model: str = "openrouter/google/gemini-3-flash-preview"
-    # Tried in order if the main model keeps failing, e.g. '["openai/gpt-4o"]' (JSON list)
-    fallback_models: list[str] = []
     temperature: float = 0.1
     max_tokens: int = 16384
 

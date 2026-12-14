@@ -87,7 +87,9 @@ def check_name(text: str) -> str:
 
 def check_statement(statement: FormalStatement) -> FormalStatement:
     """Validate a formal statement; binders may be empty (a problem with no variables)."""
-    binders = check_fragment(statement.binders, "Binders") if (statement.binders or "").strip() else ""
+    binders = (
+        check_fragment(statement.binders, "Binders") if (statement.binders or "").strip() else ""
+    )
     return FormalStatement(binders=binders, goal=check_fragment(statement.goal, "Goal"))
 
 

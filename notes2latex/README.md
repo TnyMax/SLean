@@ -36,19 +36,20 @@ Inside the verification stage, for the confirmed steps:
 
 ## Running SLean
 
-You need Python 3.12+, [uv](https://docs.astral.sh/uv/), Node 22+, and a Lean 4 + Mathlib project (`lean_verifier`) next to this folder:
+You need Python 3.12+, [uv](https://docs.astral.sh/uv/), Node 22+ and Lean 4 (installed with elan). The repository has two folders:
 
 ```text
 SLean/
-  notes2latex/     <- this repository
-  lean_verifier/   <- Lake project with Mathlib
+  notes2latex/     <- the app (run commands here)
+  lean_verifier/   <- Lake project with Mathlib; SLean finds it automatically
 ```
 
 ```bash
 # once
+cd lean_verifier && lake exe cache get && cd ..   # download compiled Mathlib
+cd notes2latex
 make install                       # uv sync + npm install
 cd frontend && npm run build && cd ..
-cd ../lean_verifier && lake exe cache get && cd ../notes2latex
 
 # every time
 uv run slean serve                 # then open http://localhost:8000
@@ -63,7 +64,6 @@ Set these in `.env` or the environment:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `NOTES2LATEX_MODEL` | `openrouter/google/gemini-3-flash-preview` | LLM for transcription and translation |
-| `NOTES2LATEX_FALLBACK_MODELS` | `[]` | JSON list of models to try if the main one keeps failing |
 | `NOTES2LATEX_LEAN_PROJECT_DIR` | found automatically | The `lean_verifier` Lake project |
 | `NOTES2LATEX_LEAN_TIMEOUT` | `900` | Seconds for one Lean run |
 | `NOTES2LATEX_LEAN_WORKERS` | `0` (auto) | Lean processes at once; auto is half the CPU cores, at most 4 |
