@@ -111,21 +111,12 @@ class TestWitnessTheorem:
             " ∧ (a * b ≥ 1) ∧ (∀ x y : ℝ, x ^ 2 + y ^ 2 ≥ 2 * x * y) ∧ ¬ (d ^ 2 + 1 ≥ 2)"
         )
         assert "∀ (a b c" not in header and "specialize" not in "\n".join(proof)
-        assert proof[0] == "dsimp only"  # unfolds the lets
-        assert proof[1] == "refine ⟨" + ", ".join(["?_"] * 7) + "⟩"
-        bullets = [line for line in proof if line.startswith("· -- ")]
-        assert bullets == [
-            "· -- ha : 0 < a",
-            "· -- hb : 0 < b",
-            "· -- hc : 0 < c",
-            "· -- h : min (a * b) (min (b * c) (c * a)) ≥ 1",
-            "· -- s1 : a * b ≥ 1",
-            "· -- s2 : ∀ x y : ℝ, x ^ 2 + y ^ 2 ≥ 2 * x * y",
-            "· -- the step fails here",
-        ]
-        min_proof = proof[proof.index("· -- h : min (a * b) (min (b * c) (c * a)) ≥ 1") + 1]
-        assert "(norm_num [min_def, max_def]; done)" in min_proof
-        lemma_proof = proof[proof.index("· -- s2 : ∀ x y : ℝ, x ^ 2 + y ^ 2 ≥ 2 * x * y") + 1]
+        assert proof[0:4] == [line.strip() for line in lines[1:5]]
+        assert "have d_def : d = (a + b + c) / 3 := rfl" in proof
+        assert proof[-1] == "exact ⟨ha, hb, hc, h, s1, s2, h_failure⟩"
+        assert "have h_failure : ¬ (d ^ 2 + 1 ≥ 2) := by" in proof
+        assert "norm_num [a, b, c, d, min_def, max_def]" in proof[-3]
+        lemma_proof = proof[next(i for i, line in enumerate(proof) if line.startswith("have s2 :")) + 1]
         assert lemma_proof.startswith("  first | (intro x y; nlinarith [sq_nonneg (x - y)]; done)")
         assert "(intro x y; intros; nlinarith [sq_nonneg (x), sq_nonneg (y)" in lemma_proof
 
@@ -401,7 +392,7 @@ class TestCounterexamples:
         step = report.steps[0]
         assert step.verdict == Verdict.ERROR_FOUND
         assert step.counterexample == {"a": "1/2", "b": "1"}
-        lean_file = (tmp_path / "lean" / "counterexamples.lean").read_text(encoding="utf-8")
+        lean_file = (tmp_path / "lean" / "refute.lean").read_text(encoding="utf-8")
         assert "    let a : ℝ := 1/2\n    let b : ℝ := 1\n" in lean_file
 
     async def test_unconfirmed_candidates_change_nothing(self, fake_lean, tmp_path, monkeypatch):
@@ -557,3 +548,71 @@ def _as_dict(report) -> dict:
     from dataclasses import asdict
 
     return asdict(report)
+
+
+ORDERED = [
+    {"kind": "wlog", "assumes": ["a ≤ b", "b ≤ c"]},
+    {"kind": "claim", "prop": "∀ x y : ℝ, x ^ 2 + y ^ 2 ≥ 2 * x * y",
+     "proof": "intro x y; nlinarith [sq_nonneg (x - y)]"},
+    {"kind": "claim", "prop": "a * b ≥ 1",
+     "defines": [{"name": "d", "type": "ℝ", "value": "(a + b + c) / 3"}]},
+    {"kind": "claim", "prop": "d ≤ a"},
+]
+
+
+async def test_ordered_retry(fake_lean, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_LEAN_PROVED", "step_2,step_3,step_4_cex_1")
+    hint = "have h := s2 ((a + d) / 2) ((b + c) / 2); nlinarith [h]"
+    llm = _llm({"steps": ORDERED}, {"steps": []}, {"steps": [{"number": 4, "proof": hint}]})
+    with patch("verifier.formalize.acompletion", llm):
+        report = await verify_solution(A1, _steps(4), AgentConfig(), _lean(fake_lean, tmp_path))
+    for call in llm.call_args_list[1:]:
+        context = json.loads(call.kwargs["messages"][1]["content"])["steps"][0]["context"]
+        for name in ("ha", "hb", "hc", "h", "d_def", "wlog1", "wlog2", "s2", "s3"):
+            assert f"({name} :" in context
+        assert "(s4 :" not in context
+    root = tmp_path / "lean"
+    assert llm.call_count == 3
+    assert f"first | ({hint}; done)" in (root / "verify.lean").read_text("utf-8")
+    source = (root / "refute.lean").read_text("utf-8")
+    assert "have wlog2 : b ≤ c := by" in source and "have s3 : a * b ≥ 1 := by" in source
+    assert "have h_failure : ¬ (d ≤ a)" in source
+    assert report.steps[-1].verdict == Verdict.ERROR_FOUND
+    assert report.steps[-1].counterexample == {"a": "1/2", "b": "2", "c": "2"}
+    assert "theorem step_4_refuted" in report.lean_source
+    for n in range(1, 5):
+        check = (root / f"typecheck_{n}.lean").read_text("utf-8")
+        assert "set_option maxHeartbeats 1000000" in check
+        assert check.count("theorem typecheck_") == 1
+
+
+async def test_unsafe_hint_ignored():
+    from verifier.formalize import propose_hints
+
+    llm = _llm({"steps": [{"number": 1, "proof": "sorry"}, {"number": 1, "proof": "simp --"}]})
+    with patch("verifier.formalize.acompletion", llm):
+        assert await propose_hints(REAL, [FormalStep(1, "claim", "a < b")], {1}, AgentConfig()) == {}
+
+
+async def test_real_mathlib_witness_and_root(tmp_path):
+    import shutil
+    from pathlib import Path
+
+    import pytest
+
+    from verifier.formalize import to_formal_step
+    from verifier.lean_runner import lean_environment, run_lean
+    from verifier.lean_source import build_counterexample_file
+    from verifier.verdicts import read_outcomes
+
+    project = Path(__file__).resolve().parents[3] / "lean_verifier"
+    if not shutil.which("lake", path=lean_environment()["PATH"]) or not (project / ".lake").exists():
+        pytest.skip("Requires the local Lake project with Mathlib installed")
+    steps = [to_formal_step(i, data) for i, data in enumerate(ORDERED, 1)]
+    file, _ = build_counterexample_file(A1, steps, {4: [{"a": "1/2", "b": "2", "c": "2"}]})
+    run = await run_lean(file.source, tmp_path / "refute.lean", project, 120)
+    assert read_outcomes(file, run)["step_4_cex_1"].proved, run.output
+    root = "((a ^ 2 + 1) * (b ^ 2 + 1) * (c ^ 2 + 1)) ^ ((1 : ℝ) / 3)"
+    file = build_typecheck_file(A1, [FormalStep(1, "claim", f"{root} ≤ 10")])
+    run = await run_lean(file.source, tmp_path / "root.lean", project, 120)
+    assert not run.timed_out and not any(m.severity == "error" for m in run.messages), run.output
