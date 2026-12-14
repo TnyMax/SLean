@@ -116,7 +116,9 @@ class TestWitnessTheorem:
         assert proof[-1] == "exact ⟨ha, hb, hc, h, s1, s2, h_failure⟩"
         assert "have h_failure : ¬ (d ^ 2 + 1 ≥ 2) := by" in proof
         assert "norm_num [a, b, c, d, min_def, max_def]" in proof[-3]
-        lemma_proof = proof[next(i for i, line in enumerate(proof) if line.startswith("have s2 :")) + 1]
+        lemma_proof = proof[
+            next(i for i, line in enumerate(proof) if line.startswith("have s2 :")) + 1
+        ]
         assert lemma_proof.startswith("  first | (intro x y; nlinarith [sq_nonneg (x - y)]; done)")
         assert "(intro x y; intros; nlinarith [sq_nonneg (x), sq_nonneg (y)" in lemma_proof
 
@@ -392,7 +394,7 @@ class TestCounterexamples:
         step = report.steps[0]
         assert step.verdict == Verdict.ERROR_FOUND
         assert step.counterexample == {"a": "1/2", "b": "1"}
-        lean_file = (tmp_path / "lean" / "refute.lean").read_text(encoding="utf-8")
+        lean_file = (tmp_path / "lean" / "candidates.lean").read_text(encoding="utf-8")
         assert "    let a : ℝ := 1/2\n    let b : ℝ := 1\n" in lean_file
 
     async def test_unconfirmed_candidates_change_nothing(self, fake_lean, tmp_path, monkeypatch):
@@ -552,10 +554,16 @@ def _as_dict(report) -> dict:
 
 ORDERED = [
     {"kind": "wlog", "assumes": ["a ≤ b", "b ≤ c"]},
-    {"kind": "claim", "prop": "∀ x y : ℝ, x ^ 2 + y ^ 2 ≥ 2 * x * y",
-     "proof": "intro x y; nlinarith [sq_nonneg (x - y)]"},
-    {"kind": "claim", "prop": "a * b ≥ 1",
-     "defines": [{"name": "d", "type": "ℝ", "value": "(a + b + c) / 3"}]},
+    {
+        "kind": "claim",
+        "prop": "∀ x y : ℝ, x ^ 2 + y ^ 2 ≥ 2 * x * y",
+        "proof": "intro x y; nlinarith [sq_nonneg (x - y)]",
+    },
+    {
+        "kind": "claim",
+        "prop": "a * b ≥ 1",
+        "defines": [{"name": "d", "type": "ℝ", "value": "(a + b + c) / 3"}],
+    },
     {"kind": "claim", "prop": "d ≤ a"},
 ]
 
@@ -573,17 +581,18 @@ async def test_ordered_retry(fake_lean, tmp_path, monkeypatch):
         assert "(s4 :" not in context
     root = tmp_path / "lean"
     assert llm.call_count == 3
-    assert f"first | ({hint}; done)" in (root / "verify.lean").read_text("utf-8")
-    source = (root / "refute.lean").read_text("utf-8")
+    assert f"first | ({hint}; done)" in (root / "hints.lean").read_text("utf-8")
+    source = (root / "candidates.lean").read_text("utf-8")
     assert "have wlog2 : b ≤ c := by" in source and "have s3 : a * b ≥ 1 := by" in source
     assert "have h_failure : ¬ (d ≤ a)" in source
     assert report.steps[-1].verdict == Verdict.ERROR_FOUND
     assert report.steps[-1].counterexample == {"a": "1/2", "b": "2", "c": "2"}
     assert "theorem step_4_refuted" in report.lean_source
-    for n in range(1, 5):
-        check = (root / f"typecheck_{n}.lean").read_text("utf-8")
-        assert "set_option maxHeartbeats 1000000" in check
-        assert check.count("theorem typecheck_") == 1
+    check = (root / "typecheck.lean").read_text("utf-8")
+    assert "set_option maxHeartbeats 400000" in check
+    assert check.count("theorem typecheck_") == 4
+    hints = (root / "hints.lean").read_text("utf-8")
+    assert "theorem step_2 " not in hints and "theorem conclusion " in hints
 
 
 async def test_unsafe_hint_ignored():
@@ -591,7 +600,9 @@ async def test_unsafe_hint_ignored():
 
     llm = _llm({"steps": [{"number": 1, "proof": "sorry"}, {"number": 1, "proof": "simp --"}]})
     with patch("verifier.formalize.acompletion", llm):
-        assert await propose_hints(REAL, [FormalStep(1, "claim", "a < b")], {1}, AgentConfig()) == {}
+        assert (
+            await propose_hints(REAL, [FormalStep(1, "claim", "a < b")], {1}, AgentConfig()) == {}
+        )
 
 
 async def test_real_mathlib_witness_and_root(tmp_path):
@@ -606,7 +617,10 @@ async def test_real_mathlib_witness_and_root(tmp_path):
     from verifier.verdicts import read_outcomes
 
     project = Path(__file__).resolve().parents[3] / "lean_verifier"
-    if not shutil.which("lake", path=lean_environment()["PATH"]) or not (project / ".lake").exists():
+    if (
+        not shutil.which("lake", path=lean_environment()["PATH"])
+        or not (project / ".lake").exists()
+    ):
         pytest.skip("Requires the local Lake project with Mathlib installed")
     steps = [to_formal_step(i, data) for i, data in enumerate(ORDERED, 1)]
     file, _ = build_counterexample_file(A1, steps, {4: [{"a": "1/2", "b": "2", "c": "2"}]})
@@ -622,11 +636,11 @@ class TestLLMJson:
     def test_repairs_fenced_nested_json(self):
         from verifier.formalize import _parse_llm_json
 
-        raw = r'''Here is the result [draft]
+        raw = r"""Here is the result [draft]
 ```json
 {"steps": [{"note": "Use "ring", then "simp" here", "prop": "\frac{1}{2} \le x",},],}
 ```
-Done.'''
+Done."""
         assert _parse_llm_json(raw) == {
             "steps": [{"note": 'Use "ring", then "simp" here', "prop": r"\frac{1}{2} \le x"}]
         }
@@ -673,8 +687,9 @@ Done.'''
         from verifier.formalize import formalize_statement
 
         llm = AsyncMock(side_effect=["no JSON", '{"goal":', '{"goal": }'])
-        with patch("verifier.formalize.acompletion", llm), pytest.raises(
-            json.JSONDecodeError, match="Expecting value"
+        with (
+            patch("verifier.formalize.acompletion", llm),
+            pytest.raises(json.JSONDecodeError, match="Expecting value"),
         ):
             await formalize_statement("test", AgentConfig())
         assert llm.await_count == 3
@@ -696,3 +711,112 @@ Done.'''
         for raw in ['{"goal":"x" "binders":"y"}', '["x" "y"]']:
             with pytest.raises(json.JSONDecodeError):
                 _parse_llm_json(raw)
+
+
+def _pin_fake_project(project):
+    (project / "lean-toolchain").write_text("leanprover/lean4:v4.36.0")
+    manifest = {"packages": [{"name": "mathlib", "rev": "fake-revision"}]}
+    (project / "lake-manifest.json").write_text(json.dumps(manifest))
+
+
+async def test_cached_batch_preserves_report(fake_lean, tmp_path, monkeypatch):
+    from verifier import lean_cache
+
+    _pin_fake_project(fake_lean)
+    monkeypatch.setenv("FAKE_LEAN_PROVED", "step_2,step_3_refuted,conclusion")
+    data = {
+        "steps": [
+            {"kind": "wlog", "assumes": ["0 ≤ n"]},
+            {"kind": "claim", "prop": "0 ≤ n"},
+            {"kind": "claim", "prop": "n > 0", "counterexample": {"n": "0"}},
+            {"kind": "claim", "prop": "n = 1"},
+        ]
+    }
+    settings = _lean(fake_lean, tmp_path)
+    config = AgentConfig(output_dir=tmp_path)
+    llm = _llm(*[data, {"steps": []}, {"steps": []}] * 2)
+    with (
+        patch.object(lean_cache, "CACHE", tmp_path / "cache.json"),
+        patch("verifier.formalize.acompletion", llm),
+    ):
+        cold = await verify_solution(INT, _steps(4), config, settings)
+        warm = await verify_solution(INT, _steps(4), config, settings)
+    assert cold == warm
+    assert not warm.proof_verified
+    assert [s.verdict for s in warm.steps] == [
+        Verdict.UNDECIDED,
+        Verdict.VERIFIED,
+        Verdict.ERROR_FOUND,
+        Verdict.UNDECIDED,
+    ]
+    events = json.loads((tmp_path / "timings.json").read_text())
+    assert sum(e["name"] == "typecheck.lean" and e["mathlib_loaded"] for e in events) == 1
+    assert {e["name"] for e in events if e["stage"] == "cache"} == {
+        "typecheck.lean",
+        "verify.lean",
+        "refute.lean",
+    }
+
+
+async def test_eight_steps_use_two_loads_then_zero(fake_lean, tmp_path, monkeypatch):
+    from verifier import lean_cache
+
+    _pin_fake_project(fake_lean)
+    proved = [f"step_{n}" for n in range(1, 9)] + ["conclusion", "problem"]
+    monkeypatch.setenv("FAKE_LEAN_PROVED", ",".join(proved))
+    data = {"steps": [{"kind": "claim", "prop": f"n + {i} = {i} + n"} for i in range(1, 9)]}
+    reports = []
+    with (
+        patch.object(lean_cache, "CACHE", tmp_path / "cache.json"),
+        patch("verifier.formalize.acompletion", _llm(data, data)),
+    ):
+        for loads in (2, 0):
+            report = await verify_solution(
+                INT, _steps(8), AgentConfig(output_dir=tmp_path), _lean(fake_lean, tmp_path)
+            )
+            reports.append(report)
+            log = tmp_path / "timings.json"
+            assert sum(e["mathlib_loaded"] for e in json.loads(log.read_text())) == loads
+            log.unlink()
+    assert reports[0] == reports[1] and reports[0].proof_verified
+
+
+async def test_timeout_and_environment_invalidation(fake_lean, tmp_path, monkeypatch):
+    from verifier import lean_cache
+    from verifier.lean_runner import run_lean
+
+    _pin_fake_project(fake_lean)
+    path = tmp_path / "lean" / "verify.lean"
+    cache = tmp_path / "cache.json"
+    source = build_verification_file(INT, []).source
+    with patch.object(lean_cache, "CACHE", cache):
+        monkeypatch.setenv("FAKE_LEAN_SLEEP", "2")
+        assert (await run_lean(source, path, fake_lean, 0.1)).timed_out
+        assert not cache.exists()
+        monkeypatch.setenv("FAKE_LEAN_SLEEP", "0")
+        await run_lean(source, path, fake_lean, 10)
+        assert not lean_cache.Check(source, fake_lean).source
+        assert lean_cache.Check(
+            source.replace("maxHeartbeats ", "maxHeartbeats 1"), fake_lean
+        ).source
+        (fake_lean / "lean-toolchain").write_text("changed")
+        assert lean_cache.Check(source, fake_lean).source
+        _pin_fake_project(fake_lean)
+        manifest = fake_lean / "lake-manifest.json"
+        manifest.write_text(manifest.read_text().replace("fake-revision", "changed"))
+        assert lean_cache.Check(source, fake_lean).source
+
+
+async def test_speculation_reuses_only_unchanged_input(tmp_path):
+    from verifier import speculation
+
+    steps = _steps(1)
+    cfg = AgentConfig(output_dir=tmp_path)
+    result = [FormalStep(1, "claim", "0 = 0")]
+    with patch("verifier.speculation.formalize_steps", AsyncMock(return_value=result)) as model:
+        speculation.start("job", INT, steps, cfg)
+        assert await speculation.take("job", INT, steps, cfg) == result
+        assert await speculation.take("job", INT, steps, cfg) is None
+        model.assert_awaited_once()
+        speculation.start("job", INT, steps, cfg)
+        assert await speculation.take("job", REAL, steps, cfg) is None

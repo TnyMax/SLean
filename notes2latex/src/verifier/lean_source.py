@@ -28,7 +28,14 @@ from itertools import combinations, permutations
 
 from verifier.models import Definition, FormalStatement, FormalStep
 
-HEADER = ["import Mathlib", "", "set_option maxHeartbeats 1000000", ""]
+from core.config import get_settings
+
+
+def _header() -> list[str]:
+    budget = get_settings().lean_max_heartbeats
+    return ["import Mathlib", "", f"set_option maxHeartbeats {budget}", ""]
+
+
 STANDARD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 
 # Parts of the verification file (see build_verification_file).
@@ -354,7 +361,7 @@ class LeanFile:
 
 class _FileBuilder:
     def __init__(self) -> None:
-        self.lines = list(HEADER)
+        self.lines = _header()
         self.declarations: list[Declaration] = []
 
     def add(
@@ -379,11 +386,11 @@ class _FileBuilder:
 
 def build_statement_check(statement: FormalStatement) -> str:
     """A file that only asks Lean whether the statement is well-formed."""
-    return "\n".join([*HEADER, f"{statement.signature()} :=", "  by sorry", ""])
+    return "\n".join([*_header(), f"{statement.signature()} :=", "  by sorry", ""])
 
 
 def build_typecheck_file(
-    statement: FormalStatement, steps: list[FormalStep], only: int | None = None
+    statement: FormalStatement, steps: list[FormalStep], numbers: set[int] | None = None
 ) -> LeanFile:
     """Is each translation valid Lean? Fast: no proof search, every proof is ``sorry``.
 
@@ -393,7 +400,7 @@ def build_typecheck_file(
     """
     builder = _FileBuilder()
     for step in steps:
-        if only is not None and step.number != only:
+        if numbers is not None and step.number not in numbers:
             continue
         if step.kind == "claim" or step.defines or step.assumes:
             context = step_context(statement, scope_of(steps, step.number, claims=False))
@@ -496,8 +503,9 @@ def witness_theorem(
 
 
 def build_counterexample_file(
-    statement: FormalStatement, steps: list[FormalStep], candidates: dict[int, list[dict]],
-    initial: LeanFile | None = None,
+    statement: FormalStatement,
+    steps: list[FormalStep],
+    candidates: dict[int, list[dict]],
 ) -> tuple[LeanFile, dict[str, dict[str, str]]]:
     """One witness theorem per candidate assignment: ``step_k_cex_j``.
 
@@ -505,9 +513,6 @@ def build_counterexample_file(
     as "Counterexample: a = 1/2, b = 2".
     """
     builder = _FileBuilder()
-    if initial is not None:
-        builder.lines = initial.source.split("\n")
-        builder.declarations = list(initial.declarations)
     values_by_name: dict[str, dict[str, str]] = {}
     by_number = {s.number: s for s in steps}
     for number, assignments in candidates.items():
