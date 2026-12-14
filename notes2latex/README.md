@@ -13,7 +13,7 @@
 Every step in a solution receives one of three verdicts:
 
 * **Verified:** Lean accepts the step cleanly with zero `sorry` placeholders and no extra axioms.
-* **Error Found:** A specific step is demonstrably false (e.g., disproven via counterexample or automated arithmetic/algebra tactics).
+* **Counterexample Found** (shown as **False** when no values are needed): Lean proved the step does not follow, usually by checking concrete values such as `a = 1/2, b = 1`. Candidate values come from the LLM and from Mathlib's `plausible`, but only a Lean proof can mark a step wrong.
 * **Undecided:** Autoformalization or proof search timed out. *Undecided does not mean the student is wrong—only that the machine could not confirm the step.*
 
 ## Pipeline Architecture
@@ -25,3 +25,50 @@ Handwritten Scan
   ──▶ Locked Problem Statement (human-confirmed Lean theorem header)
   ──▶ Step-by-Step Lean 4 Translation & Proof Search
   ──▶ Annotated Diagnostic Report
+```
+
+Inside the verification stage, for the confirmed steps:
+
+1. The LLM translates every step (definitions like "let d = a − b" stay in scope as `d` with `d_def : d = a - b`).
+2. A fast type-check run finds translations that are not valid Lean; only those are repaired (at most twice), so a repair can never weaken a step Lean already accepted.
+3. The proof file and the refutation file run in parallel (`NOTES2LATEX_LEAN_WORKERS`).
+4. Steps still undecided get counterexample candidates, which Lean checks with `norm_num`.
+
+## Running SLean
+
+You need Python 3.12+, [uv](https://docs.astral.sh/uv/), Node 22+ and Lean 4 (installed with elan). The repository has two folders:
+
+```text
+SLean/
+  notes2latex/     <- the app (run commands here)
+  lean_verifier/   <- Lake project with Mathlib; SLean finds it automatically
+```
+
+```bash
+# once
+cd lean_verifier && lake exe cache get && cd ..   # download compiled Mathlib
+cd notes2latex
+make install                       # uv sync + npm install
+cd frontend && npm run build && cd ..
+
+# every time
+uv run slean serve                 # then open http://localhost:8000
+```
+
+On Windows, make sure `%USERPROFILE%\.elan\bin` is on `PATH` (SLean adds it for its own Lean runs). `uv run notes2latex serve` still works as an alias. For development with live reload, use `make dev`.
+
+## Configuration
+
+Set these in `.env` or the environment:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `NOTES2LATEX_MODEL` | `openrouter/google/gemini-3-flash-preview` | LLM for transcription and translation |
+| `NOTES2LATEX_LEAN_PROJECT_DIR` | found automatically | The `lean_verifier` Lake project |
+| `NOTES2LATEX_LEAN_TIMEOUT` | `900` | Seconds for one Lean run |
+| `NOTES2LATEX_LEAN_WORKERS` | `0` (auto) | Lean processes at once; auto is half the CPU cores, at most 4 |
+
+## After verification
+
+* **Re-verify from here:** edit a step that is wrong or undecided; earlier steps keep their verdicts, and that step and every later one are checked again. Edits are logged in `step_edits.json`.
+* **Downloads:** the full `.lean` file (save it in `lean_verifier` and open it in VS Code with the Lean InfoView) and a Markdown report.

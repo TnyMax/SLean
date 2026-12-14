@@ -105,8 +105,8 @@ export function SettingsPage() {
         <CardHeader>
           <CardTitle>Settings</CardTitle>
           <CardDescription>
-            Configure your model and API key. These are saved locally in your
-            browser and used for all future conversions.
+            Configure the model and API key SLean uses. These are saved locally
+            in your browser and used for every solution you check.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-6">
@@ -198,9 +198,9 @@ export function SettingsPage() {
               spellCheck={false}
             />
             <p className="text-xs text-muted-foreground">
-              Customize the LaTeX preamble used for all conversions. Add your
-              own <code>\newcommand</code> definitions, packages, and theorem
-              styles.
+              Customize the LaTeX preamble SLean uses to compile transcriptions.
+              Add your own <code>\newcommand</code> definitions, packages, and
+              theorem styles.
             </p>
           </div>
 

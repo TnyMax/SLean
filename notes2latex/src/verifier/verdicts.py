@@ -3,14 +3,14 @@
 The rule for "Lean proved X" is strict and the same everywhere: no error inside X's lines,
 and ``#print axioms X`` lists only Lean's three standard axioms (a failed or ``sorry``
 proof shows up as ``sorryAx``). Anything we can't read counts as not proved, so a parsing
-problem can only ever produce UNDECIDED, never a false VERIFIED.
+problem can only ever produce UNDECIDED, never a false VERIFIED or a false ERROR_FOUND.
 """
 
 import re
 from dataclasses import dataclass
 
 from verifier.lean_runner import LeanMessage, LeanRun
-from verifier.lean_source import STANDARD_AXIOMS, Declaration, LeanFile
+from verifier.lean_source import STANDARD_AXIOMS, Declaration, LeanFile, parse_counterexample
 from verifier.models import FormalStep, StepReport, Verdict
 
 _DEPENDS_RE = re.compile(r"'([^']+)' depends on axioms: \[([^\]]*)\]")
@@ -40,12 +40,50 @@ def read_outcomes(lean_file: LeanFile, run: LeanRun) -> dict[str, Outcome]:
     return outcomes
 
 
-def judge_step(step: FormalStep, outcomes: dict[str, Outcome], timed_out: bool) -> StepReport:
+def typecheck_errors(lean_file: LeanFile, run: LeanRun) -> dict[int, str]:
+    """Step number -> Lean's error, for translations that are not valid Lean.
+
+    Any error in a type-check declaration counts (its proof is just ``sorry``, so an error
+    can only come from the statement). If Lean timed out, nothing could be read, so every
+    step is reported rather than silently passed.
+    """
+    bad = {}
+    for d in lean_file.declarations:
+        errors = [m.text for m in run.messages if m.severity == "error" and _inside(m, d)]
+        if errors:
+            bad[d.step] = errors[0]
+        elif run.timed_out:
+            bad[d.step] = "Lean timed out while reading this translation."
+    return bad
+
+
+def shadow_candidates(lean_file: LeanFile, run: LeanRun, binders: str) -> dict[int, list[dict]]:
+    """Step number -> counterexamples ``plausible`` printed (candidates only, not verdicts)."""
+    found: dict[int, list[dict]] = {}
+    for d in lean_file.declarations:
+        for m in run.messages:
+            if m.severity == "error" and _inside(m, d):
+                if values := parse_counterexample(m.text, binders):
+                    found.setdefault(d.step, []).append(values)
+                    break
+    return found
+
+
+def judge_step(
+    step: FormalStep,
+    outcomes: dict[str, Outcome],
+    timed_out: bool,
+    values: dict[str, dict[str, str]] | None = None,
+) -> StepReport:
+    """*values* maps each refutation theorem's name to the counterexample it plugs in."""
+    if step.kind == "failed":
+        return StepReport(
+            step.number, Verdict.UNDECIDED, f"Could not translate this step into Lean: {step.note}"
+        )
     if step.kind != "claim":
         return StepReport(step.number, Verdict.UNDECIDED, f"Nothing to check: {step.note}")
 
     follows = outcomes.get(f"step_{step.number}")
-    refuted = outcomes.get(f"step_{step.number}_refuted")
     earlier = "the problem's hypotheses and the earlier steps"
 
     if follows and follows.header_error:
@@ -59,14 +97,15 @@ def judge_step(step: FormalStep, outcomes: dict[str, Outcome], timed_out: bool) 
         return StepReport(
             step.number, Verdict.VERIFIED, f"Lean proved this from {earlier}.", step.prop
         )
-    if refuted and refuted.proved:
-        values = ", ".join(f"{name} = {value}" for name, value in step.counterexample.items())
-        where = f" Counterexample: {values}." if values else ""
+    if refutation := _proved_refutation(step.number, outcomes):
+        counterexample = (values or {}).get(refutation, {})  # shown separately in the UI
+        how = " Lean checked these values:" if counterexample else ""
         return StepReport(
             step.number,
             Verdict.ERROR_FOUND,
-            f"This does not follow from {earlier}.{where}",
+            f"This does not follow from {earlier}.{how}",
             step.prop,
+            counterexample,
         )
     reason = (
         "Lean ran out of time before deciding this step."
@@ -82,6 +121,32 @@ def judge_conclusion(outcomes: dict[str, Outcome]) -> StepReport:
         return StepReport(0, Verdict.VERIFIED, "Your steps reach the official statement.")
     return StepReport(
         0, Verdict.UNDECIDED, "Lean could not derive the official statement from your steps."
+    )
+
+
+def whole_proof_verified(
+    steps: list[FormalStep], reports: list[StepReport], conclusion: StepReport
+) -> bool:
+    """True only if every step that says something was proved, and so was the conclusion.
+
+    Together these are a complete proof: each claim follows from the earlier ones, and the
+    goal follows from all of them. A step whose translation failed counts against it,
+    because then part of the student's argument was never checked.
+    """
+    by_number = {r.number: r for r in reports}
+    for step in steps:
+        if step.kind == "failed":
+            return False
+        if step.kind == "claim" and by_number[step.number].verdict != Verdict.VERIFIED:
+            return False
+    return conclusion.verdict == Verdict.VERIFIED
+
+
+def _proved_refutation(number: int, outcomes: dict[str, Outcome]) -> str | None:
+    """Name of a proved refutation of step *number* (the first one, if several)."""
+    prefixes = (f"step_{number}_refuted", f"step_{number}_cex_")
+    return next(
+        (name for name, o in outcomes.items() if o.proved and name.startswith(prefixes)), None
     )
 
 

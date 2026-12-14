@@ -413,7 +413,7 @@ async def finalize_node(state: PipelineState) -> dict:
 async def extract_steps_node(state: PipelineState) -> dict:
     """Split the final LaTeX into numbered steps and save them for the confirmation screen."""
     config = get_config(state)
-    steps = split_steps(state["accumulated_body"])
+    steps = split_steps(state["accumulated_body"], problem=config.problem_statement)
     save_steps(config.output_dir / STEPS_FILENAME, steps)
     logger.info("Extracted %d step(s)", len(steps))
     return {"steps": [asdict(step) for step in steps]}

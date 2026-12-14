@@ -117,3 +117,79 @@ async def test_older_job_without_problem_text_is_refused(client):
     assert "no official problem statement" in response.json()["detail"]
     job = (await client.get("/api/v1/jobs/oldjob000001")).json()
     assert job["status"] == "confirmed" and job["has_report"] is False
+
+
+async def _completed_job(client) -> str:
+    """Run a job through to a report (step 1 verified, step 2 refuted with n = 0)."""
+    llm = AsyncMock(side_effect=[json.dumps(STATEMENT), json.dumps(STEPS)])
+    with (
+        patch("agent.graph.transcribe_text", new_callable=AsyncMock, return_value=TRANSCRIBED),
+        patch("agent.graph.compile_latex", return_value=OK),
+        patch("verifier.formalize.acompletion", llm),
+    ):
+        form = {"problem_statement": "Prove n^2 + n is even.", "typed_solution": "..."}
+        job_id = (await client.post("/api/v1/jobs", data=form)).json()["job_id"]
+        await _wait(client, job_id, "awaiting_confirmation")
+        steps = (await client.get(f"/api/v1/jobs/{job_id}/steps")).json()["steps"]
+        await client.post(f"/api/v1/jobs/{job_id}/confirm", json={"steps": steps})
+        await client.post(f"/api/v1/jobs/{job_id}/statement/formalize", json={})
+        await _wait(client, job_id, "awaiting_statement")
+        await client.post(f"/api/v1/jobs/{job_id}/statement/confirm", json=STATEMENT)
+        await _wait(client, job_id, "completed")
+    return job_id
+
+
+async def test_progress_counterexample_and_exports(client):
+    job_id = await _completed_job(client)
+
+    progress = (await client.get(f"/api/v1/jobs/{job_id}/verification/progress")).json()
+    assert progress == {"stages": {"1": "done", "2": "done"}}
+
+    report = (await client.get(f"/api/v1/jobs/{job_id}/report")).json()
+    assert report["steps"][1]["counterexample"] == {"n": "0"}
+
+    lean = await client.get(f"/api/v1/jobs/{job_id}/report/lean")
+    assert lean.status_code == 200
+    assert f'filename="slean_{job_id}.lean"' in lean.headers["content-disposition"]
+    assert lean.text.startswith("import Mathlib") and "theorem problem (n : ℤ)" in lean.text
+
+    markdown = await client.get(f"/api/v1/jobs/{job_id}/report/markdown")
+    assert "| 2 | Counterexample Found |" in markdown.text
+    assert "Prove n^2 + n is even." in markdown.text
+
+
+async def test_reverify_from_an_edited_step(client, tmp_path):
+    job_id = await _completed_job(client)
+    fixed = {"steps": [{"kind": "claim", "prop": "Even (n * (n + 1))", "proof": "decide"}]}
+    llm = AsyncMock(side_effect=[json.dumps(fixed)])
+    with patch("verifier.formalize.acompletion", llm):
+        response = await client.post(
+            f"/api/v1/jobs/{job_id}/reverify",
+            json={"from_step": 2, "latex": r"\( n(n+1) \) is even"},
+        )
+        assert response.json()["status"] == "verifying"
+        await _wait(client, job_id, "completed")
+
+    report = (await client.get(f"/api/v1/jobs/{job_id}/report")).json()
+    assert report["steps"][0]["verdict"] == "VERIFIED"  # reused, not re-checked
+    assert report["steps"][1]["lean"] == "Even (n * (n + 1))"
+    steps = (await client.get(f"/api/v1/jobs/{job_id}/steps")).json()["steps"]
+    assert steps[1]["latex"] == r"\( n(n+1) \) is even"
+    edits = json.loads(
+        (tmp_path / "data" / "jobs" / job_id / "output" / "step_edits.json").read_text("utf-8")
+    )
+    assert edits[0]["step"] == 2 and "odd" in edits[0]["before"]
+
+
+async def test_reverify_is_refused_before_a_report_exists(client):
+    with (
+        patch("agent.graph.transcribe_text", new_callable=AsyncMock, return_value=TRANSCRIBED),
+        patch("agent.graph.compile_latex", return_value=OK),
+    ):
+        form = {"problem_statement": "Prove n^2 + n is even.", "typed_solution": "..."}
+        job_id = (await client.post("/api/v1/jobs", data=form)).json()["job_id"]
+        await _wait(client, job_id, "awaiting_confirmation")
+    response = await client.post(
+        f"/api/v1/jobs/{job_id}/reverify", json={"from_step": 1, "latex": "x"}
+    )
+    assert response.status_code == 409

@@ -20,7 +20,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="notes2latex",
+    title="SLean",
     version="0.1.0",
     lifespan=lifespan,
 )
@@ -38,7 +38,7 @@ app.include_router(preamble_router, prefix="/api/v1")
 app.include_router(verification_router, prefix="/api/v1")
 
 # Serve frontend static files if built.
-# Resolved relative to cwd — both local dev (`uv run notes2latex serve` from project root)
+# Resolved relative to cwd — both local dev (`uv run slean serve` from project root)
 # and Docker (WORKDIR /app) run from the directory containing frontend/dist.
 _frontend_dist = Path("frontend/dist")
 if _frontend_dist.is_dir():

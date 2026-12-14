@@ -1,7 +1,7 @@
 [project]
 name = "notes2latex"
 version = "0.1.0"
-description = "Convert handwritten math notes to compiled LaTeX using vision LLMs"
+description = "SLean: step-by-step Lean 4 verification of olympiad solutions (built on notes2latex)"
 readme = "README.md"
 authors = [
     { name = "advaypakhale", email = "advay.pakhale@gmail.com" }
@@ -36,7 +36,8 @@ packages = ["src/agent", "src/api", "src/cli", "src/clients", "src/compiler", "s
 "src/app.py" = "app.py"
 
 [project.scripts]
-notes2latex = "cli.cli:app"
+slean = "cli.cli:app"
+notes2latex = "cli.cli:app"  # compatibility alias for the original command
 
 [dependency-groups]
 dev = [

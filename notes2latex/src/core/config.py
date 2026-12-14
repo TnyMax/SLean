@@ -54,6 +54,7 @@ class Settings(BaseSettings):
     # Lake project with Mathlib; found automatically unless set (see LEAN_PROJECT_CANDIDATES)
     lean_project_dir: Path | None = Field(default=None, validate_default=True)
     lean_timeout: int = 900  # seconds for one `lake env lean` run
+    lean_workers: int = 0  # Lean processes at once; 0 = automatic (half the CPU cores, max 4)
 
     @field_validator("lean_project_dir")
     @classmethod

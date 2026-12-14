@@ -1,6 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { CheckCircle2, CircleHelp, CircleX, Loader2, Lock } from "lucide-react";
+import {
+  CheckCircle2,
+  CircleHelp,
+  CircleX,
+  Download,
+  FileText,
+  Loader2,
+  Lock,
+  Pencil,
+  RotateCcw,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -12,16 +22,23 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import { MathPreview } from "@/components/MathPreview";
 import {
   confirmStatement,
+  getProgress,
   getReport,
   getStatement,
   getSteps,
+  leanDownloadUrl,
+  markdownDownloadUrl,
+  reverifyFrom,
   startFormalization,
 } from "@/lib/api";
 import type {
   LeanStatement,
+  Stage,
+  Step,
   StepsResponse,
   StepVerdict,
   Verdict,
@@ -45,7 +62,7 @@ const VERDICTS: Record<
     Icon: CheckCircle2,
   },
   ERROR_FOUND: {
-    label: "Error Found",
+    label: "Counterexample Found", // "False" when Lean refuted it without values
     className: "text-red-700 border-red-300 bg-red-50",
     Icon: CircleX,
   },
@@ -59,13 +76,191 @@ const VERDICTS: Record<
 const message = (err: unknown) =>
   err instanceof Error ? err.message : "Something went wrong";
 
-function VerdictBadge({ verdict }: { verdict: Verdict }) {
-  const { label, className, Icon } = VERDICTS[verdict];
+const STAGES: Record<Stage, string> = {
+  formalizing: "Formalizing",
+  proving: "Proving in Lean",
+  counterexamples: "Testing counterexamples",
+  done: "Checked",
+};
+
+const hasValues = (v?: Record<string, string>) =>
+  v !== undefined && Object.keys(v).length > 0;
+
+const showValues = (values: Record<string, string>) =>
+  Object.entries(values)
+    .map(([name, value]) => `${name} = ${value}`)
+    .join(", ");
+
+function VerdictBadge({ verdict }: { verdict: StepVerdict }) {
+  const { label, className, Icon } = VERDICTS[verdict.verdict];
+  const shown =
+    verdict.verdict === "ERROR_FOUND" && !hasValues(verdict.counterexample)
+      ? "False"
+      : label;
   return (
     <Badge variant="outline" className={className}>
       <Icon className="mr-1 h-3 w-3" />
-      {label}
+      {shown}
     </Badge>
+  );
+}
+
+function StageBadge({ stage }: { stage: Stage }) {
+  return (
+    <Badge
+      variant="outline"
+      className="text-blue-700 border-blue-300 bg-blue-50"
+    >
+      {stage === "done" ? (
+        <CheckCircle2 className="mr-1 h-3 w-3" />
+      ) : (
+        <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+      )}
+      {STAGES[stage]}
+    </Badge>
+  );
+}
+
+/** One step: its LaTeX, then its live stage or its verdict, feedback and Lean. */
+function StepRow({
+  step,
+  verdict,
+  stage,
+  canEdit,
+  onReverify,
+}: {
+  step: Step;
+  verdict?: StepVerdict;
+  stage?: Stage;
+  canEdit: boolean;
+  onReverify: (latex: string) => Promise<void>;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [latex, setLatex] = useState(step.latex);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const submit = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      await onReverify(latex);
+      setEditing(false);
+    } catch (err) {
+      setError(message(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <li className="rounded-md border px-3 py-2 space-y-1">
+      <div className="flex items-start gap-3">
+        <span className="text-sm font-semibold w-14 shrink-0">
+          Step {step.number}
+        </span>
+        <MathPreview latex={editing ? latex : step.latex} className="flex-1" />
+        {stage ? (
+          <StageBadge stage={stage} />
+        ) : (
+          verdict && <VerdictBadge verdict={verdict} />
+        )}
+      </div>
+      {verdict && !stage && (
+        <div className="pl-[4.25rem] space-y-1">
+          <p className="text-sm text-muted-foreground">{verdict.feedback}</p>
+          {hasValues(verdict.counterexample) && (
+            <p className="text-sm rounded-md border border-red-200 bg-red-50 text-red-800 px-2 py-1 font-mono">
+              Counterexample: {showValues(verdict.counterexample!)}
+            </p>
+          )}
+          {verdict.lean && (
+            <code className="block text-xs font-mono text-muted-foreground">
+              {verdict.lean}
+            </code>
+          )}
+          {canEdit && !editing && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="-ml-2"
+              onClick={() => setEditing(true)}
+            >
+              <Pencil className="mr-1 h-3 w-3" />
+              Edit this step
+            </Button>
+          )}
+          {editing && (
+            <div className="space-y-2 pt-1">
+              <Textarea
+                autoFocus
+                value={latex}
+                onChange={(e) => setLatex(e.target.value)}
+                rows={Math.min(6, latex.split("\n").length + 1)}
+                className="font-mono text-xs"
+                aria-label={`LaTeX for step ${step.number}`}
+              />
+              <p className="text-xs text-muted-foreground">
+                Steps before this one keep their verdicts. This step and every
+                step after it are checked again.
+              </p>
+              {error && <p className="text-sm text-destructive">{error}</p>}
+              <div className="flex gap-2">
+                <Button
+                  size="sm"
+                  onClick={submit}
+                  disabled={
+                    busy || !latex.trim() || latex.trim() === step.latex
+                  }
+                >
+                  {busy ? (
+                    <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                  ) : (
+                    <RotateCcw className="mr-1 h-3 w-3" />
+                  )}
+                  Re-verify from here
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setEditing(false);
+                    setLatex(step.latex);
+                  }}
+                  disabled={busy}
+                >
+                  Cancel
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </li>
+  );
+}
+
+/** Download the checked Lean file (open it in VS Code) or a Markdown summary. */
+function Downloads({ jobId }: { jobId: string }) {
+  return (
+    <div className="flex flex-wrap gap-2">
+      <Button variant="outline" asChild>
+        <a href={leanDownloadUrl(jobId)} download>
+          <Download className="mr-2 h-4 w-4" />
+          Download .lean file
+        </a>
+      </Button>
+      <Button variant="outline" asChild>
+        <a href={markdownDownloadUrl(jobId)} download>
+          <FileText className="mr-2 h-4 w-4" />
+          Download report (.md)
+        </a>
+      </Button>
+      <p className="text-xs text-muted-foreground basis-full">
+        Save the .lean file in your lean_verifier folder and open it in VS Code
+        to step through every proof in the Lean InfoView.
+      </p>
+    </div>
   );
 }
 
@@ -211,13 +406,28 @@ export function VerificationView({
   const [review, setReview] = useState<StepsResponse | null>(null);
   const [statement, setStatement] = useState<LeanStatement | null>(null);
   const [report, setReport] = useState<VerificationReport | null>(null);
+  const [stages, setStages] = useState<Record<string, Stage>>({});
   const [actionError, setActionError] = useState("");
 
+  // Steps can change after a re-verification, so reload them when a run finishes.
+  const finished = status === "completed";
   useEffect(() => {
     getSteps(jobId)
       .then(setReview)
       .catch(() => setReview(null));
-  }, [jobId]);
+  }, [jobId, finished]);
+
+  // While Lean works, show each step's stage, refreshed every 1.5 seconds.
+  useEffect(() => {
+    if (status !== "verifying") return;
+    const load = () =>
+      getProgress(jobId)
+        .then((p) => setStages(p.stages))
+        .catch(() => {});
+    load();
+    const timer = setInterval(load, 1500);
+    return () => clearInterval(timer);
+  }, [jobId, status]);
 
   useEffect(() => {
     if (status === "confirmed" || status === "formalizing") return;
@@ -249,6 +459,12 @@ export function VerificationView({
   const verdictFor = (n: number): StepVerdict | undefined =>
     report?.steps.find((s) => s.number === n);
   const shownError = actionError || errorMessage;
+
+  const reverify = async (fromStep: number, latex: string) => {
+    await reverifyFrom(jobId, fromStep, latex);
+    setStages({});
+    onStatusChange("verifying");
+  };
 
   return (
     <div className="space-y-4">
@@ -306,35 +522,29 @@ export function VerificationView({
           {status === "verifying" && (
             <Spinner text="Lean is checking your steps..." />
           )}
-          {report && <OverallResult report={report} />}
+          {report && status === "completed" && (
+            <OverallResult report={report} />
+          )}
           <ol className="space-y-2">
             {review?.steps.map((step) => {
               const verdict = verdictFor(step.number);
               return (
-                <li
-                  key={step.number}
-                  className="rounded-md border px-3 py-2 space-y-1"
-                >
-                  <div className="flex items-start gap-3">
-                    <span className="text-sm font-semibold w-14 shrink-0">
-                      Step {step.number}
-                    </span>
-                    <MathPreview latex={step.latex} className="flex-1" />
-                    {verdict && <VerdictBadge verdict={verdict.verdict} />}
-                  </div>
-                  {verdict && (
-                    <div className="pl-[4.25rem] space-y-1">
-                      <p className="text-sm text-muted-foreground">
-                        {verdict.feedback}
-                      </p>
-                      {verdict.lean && (
-                        <code className="block text-xs font-mono text-muted-foreground">
-                          {verdict.lean}
-                        </code>
-                      )}
-                    </div>
-                  )}
-                </li>
+                <StepRow
+                  key={`${step.number}:${step.latex}`}
+                  step={step}
+                  verdict={verdict}
+                  stage={
+                    status === "verifying"
+                      ? stages[String(step.number)]
+                      : undefined
+                  }
+                  canEdit={
+                    status === "completed" &&
+                    verdict !== undefined &&
+                    verdict.verdict !== "VERIFIED"
+                  }
+                  onReverify={(latex) => reverify(step.number, latex)}
+                />
               );
             })}
           </ol>
@@ -344,16 +554,18 @@ export function VerificationView({
               <p className="text-sm text-muted-foreground flex-1">
                 {report.conclusion.feedback}
               </p>
-              <VerdictBadge verdict={report.conclusion.verdict} />
+              <VerdictBadge verdict={report.conclusion} />
             </div>
           )}
         </CardContent>
       </Card>
 
+      {report && status === "completed" && <Downloads jobId={jobId} />}
+
       {report && (
         <details className="rounded-md border p-3">
           <summary className="cursor-pointer text-sm font-medium">
-            Show the Lean file that was checked
+            Show the full Lean file
           </summary>
           <pre className="mt-2 text-xs bg-muted rounded-md p-3 overflow-auto max-h-[60vh] font-mono">
             {report.lean_source}

@@ -35,4 +35,4 @@ COPY --from=frontend /app/frontend/dist frontend/dist
 ENV PATH="/app/.venv/bin:$PATH"
 
 EXPOSE 8000
-CMD ["notes2latex", "serve"]
+CMD ["slean", "serve"]

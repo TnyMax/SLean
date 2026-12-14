@@ -96,6 +96,14 @@ export interface StepVerdict {
   verdict: Verdict;
   feedback: string;
   lean: string;
+  counterexample?: Record<string, string>; // values Lean checked, for ERROR_FOUND
+}
+
+/** What the verifier is doing with a step right now. */
+export type Stage = "formalizing" | "proving" | "counterexamples" | "done";
+
+export interface VerificationProgress {
+  stages: Record<string, Stage>; // keyed by step number
 }
 
 export interface VerificationReport {

@@ -186,6 +186,7 @@ export function HomePage() {
         <CardHeader>
           <CardTitle>Check a Solution</CardTitle>
           <CardDescription>
+            SLean checks a solution step by step with the Lean 4 theorem prover.
             Enter the official problem, then upload your handwritten solution or
             type it. You will check the transcription before anything is
             verified.

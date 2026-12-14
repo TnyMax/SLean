@@ -6,6 +6,7 @@ import type {
   PagesResponse,
   ProgressEvent,
   StepsResponse,
+  VerificationProgress,
   VerificationReport,
 } from "./types";
 
@@ -192,3 +193,31 @@ export async function getReport(jobId: string): Promise<VerificationReport> {
   if (!res.ok) throw new Error("Failed to fetch the verification report");
   return res.json();
 }
+
+/** Each step's live stage while Lean is verifying. */
+export async function getProgress(
+  jobId: string,
+): Promise<VerificationProgress> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}/verification/progress`);
+  if (!res.ok) throw new Error("Failed to fetch verification progress");
+  return res.json();
+}
+
+/** Replace one step and verify it and every later step again. */
+export function reverifyFrom(
+  jobId: string,
+  fromStep: number,
+  latex: string,
+): Promise<JobResponse> {
+  return postJson(`/jobs/${jobId}/reverify`, {
+    from_step: fromStep,
+    latex,
+    config: llmConfig(),
+  });
+}
+
+/** Download links for the report: the standalone .lean file and a Markdown summary. */
+export const leanDownloadUrl = (jobId: string) =>
+  `${API_BASE}/jobs/${jobId}/report/lean`;
+export const markdownDownloadUrl = (jobId: string) =>
+  `${API_BASE}/jobs/${jobId}/report/markdown`;
