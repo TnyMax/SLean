@@ -60,13 +60,15 @@ class TestVerdicts:
 
     def test_three_verdicts(self):
         _, outcomes = self._run({"step_1", "step_2_refuted"})
-        verdicts = [judge_step(s, outcomes, timed_out=False) for s in STEPS]
+        values = {"step_2_refuted": {"n": "0"}}  # what the refutation plugged in
+        verdicts = [judge_step(s, outcomes, False, values) for s in STEPS]
         assert [v.verdict for v in verdicts] == [
             Verdict.VERIFIED,
             Verdict.ERROR_FOUND,
             Verdict.UNDECIDED,
         ]
-        assert "n = 0" in verdicts[1].feedback
+        assert verdicts[1].counterexample == {"n": "0"}
+        assert "Lean checked these values" in verdicts[1].feedback
         assert "heading" in verdicts[2].feedback
 
     def test_sorry_or_missing_axiom_info_is_never_verified(self):
@@ -165,18 +167,21 @@ class TestPipeline:
         assert "#eval" not in report.lean_source  # the unsafe proof attempt was dropped
         assert "have s2 : Odd (n * (n + 1))" in report.lean_source
 
-    async def test_rejected_translation_gets_one_retry(self, fake_lean, tmp_path, monkeypatch):
+    async def test_invalid_translation_is_repaired(self, fake_lean, tmp_path, monkeypatch):
         monkeypatch.setenv("FAKE_LEAN_BAD", "BAD")
         monkeypatch.setenv("FAKE_LEAN_PROVED", "step_1")
         lean = LeanSettings(fake_lean, 30, tmp_path / "lean")
         llm = _llm(
             {"steps": [{"kind": "claim", "prop": "BAD n"}]},
-            {"steps": [{"kind": "claim", "prop": "Even (n ^ 2 + n)"}]},
+            {"steps": [{"number": 1, "kind": "claim", "prop": "Even (n ^ 2 + n)"}]},
         )
         with patch("verifier.formalize.acompletion", llm):
             report = await verify_solution(STATEMENT, [Step(1, 1, "x")], AgentConfig(), lean)
         assert report.steps[0].verdict == Verdict.VERIFIED
-        assert "BAD n" in llm.call_args_list[1].kwargs["messages"][0]["content"]
+        repair_request = llm.call_args_list[1].kwargs["messages"]
+        assert "Lean rejected each one" in repair_request[0]["content"]
+        assert "BAD n" in repair_request[1]["content"]  # the broken translation…
+        assert "type mismatch" in repair_request[1]["content"]  # …and Lean's error
 
 
 class TestLeanProjectLocation:

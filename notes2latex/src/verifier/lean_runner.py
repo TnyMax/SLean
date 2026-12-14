@@ -3,6 +3,10 @@
 ``lake env`` puts the project's Mathlib on Lean's search path, and ``--json`` makes Lean
 print one JSON object per message, so we never parse human-readable error text.
 
+Several files can be checked at once (``run_lean_files``). Each run is a separate Lean
+process that loads Mathlib, so we cap how many run together: by default half the CPU
+cores, at most 4, because each process also needs a few GB of memory.
+
 Windows notes: elan installs ``lake.exe`` in ``%USERPROFILE%\\.elan\\bin``, which a server
 started from an IDE often lacks on its PATH, so we add it ourselves. Lean prints UTF-8
 (ℝ, ∀, ≤), so we decode bytes as UTF-8 rather than the console code page.
@@ -34,6 +38,27 @@ class LeanRun:
     messages: list[LeanMessage]
     timed_out: bool
     output: str  # raw stdout + stderr, kept for debugging
+
+
+def default_workers() -> int:
+    """How many Lean processes to run at once if the settings don't say."""
+    return max(1, min(4, (os.cpu_count() or 2) // 2))
+
+
+async def run_lean_files(
+    files: list[tuple[str, Path]], project_dir: Path, timeout: float, workers: int
+) -> list[LeanRun]:
+    """Check several ``(source, path)`` files concurrently, at most *workers* at a time.
+
+    Results come back in the same order as *files*.
+    """
+    semaphore = asyncio.Semaphore(max(1, workers))
+
+    async def one(source: str, path: Path) -> LeanRun:
+        async with semaphore:
+            return await run_lean(source, path, project_dir, timeout)
+
+    return list(await asyncio.gather(*(one(source, path) for source, path in files)))
 
 
 def lean_environment() -> dict[str, str]:

@@ -13,8 +13,9 @@ import pytest
 #   - NAME listed in FAKE_LEAN_PROVED  -> only the standard axioms (proof succeeded)
 #   - otherwise                        -> sorryAx (proof failed, Lean used sorry)
 # A theorem whose header contains a word from FAKE_LEAN_BAD gets an error on its header
-# line, like a statement Lean can't elaborate. FAKE_LEAN_NO_MATHLIB fails the import, and
-# FAKE_LEAN_SLEEP makes it hang.
+# line, like a statement Lean can't elaborate. FAKE_LEAN_COUNTEREXAMPLE="NAME|x := 1"
+# (";"-separated) makes theorem NAME fail the way `plausible` does when it finds values.
+# FAKE_LEAN_NO_MATHLIB fails the import, and FAKE_LEAN_SLEEP makes it hang.
 FAKE_LAKE = textwrap.dedent(
     """\
     #!{python}
@@ -27,6 +28,7 @@ FAKE_LAKE = textwrap.dedent(
         sys.exit(1)
     proved = set(filter(None, os.environ.get("FAKE_LEAN_PROVED", "").split(",")))
     bad = [w for w in os.environ.get("FAKE_LEAN_BAD", "").split(",") if w]
+    found = dict(e.split("|", 1) for e in os.environ.get("FAKE_LEAN_COUNTEREXAMPLE", "").split(";") if e)
     def emit(severity, line, data):
         print(json.dumps({{"severity": severity, "pos": {{"line": line, "column": 0}},
                           "fileName": path, "data": data}}, ensure_ascii=False))
@@ -34,6 +36,9 @@ FAKE_LAKE = textwrap.dedent(
     for number, text in enumerate(lines, start=1):
         if text.startswith("theorem") and any(w in text for w in bad):
             emit("error", number, "type mismatch (fake)")
+        for name, values in found.items():
+            if text.startswith(f"theorem {{name}} "):
+                emit("error", number + 2, f"===================\\nFound a counter-example!\\n{{values}}\\n(0 shrinks)")
         match = re.match(r"#print axioms (\\S+)", text)
         if match:
             name = match.group(1)

@@ -7,12 +7,22 @@ from pathlib import Path
 
 STATEMENT_FILENAME = "lean_statement.json"
 REPORT_FILENAME = "verification_report.json"
+PROGRESS_FILENAME = "verification_progress.json"
 
 
 class Verdict(StrEnum):
     VERIFIED = "VERIFIED"  # Lean proved the step, with no sorry and only standard axioms
-    ERROR_FOUND = "ERROR_FOUND"  # Lean checked a counterexample: the step does not follow
+    ERROR_FOUND = "ERROR_FOUND"  # Lean proved the step false (usually with a counterexample)
     UNDECIDED = "UNDECIDED"  # neither: translation or proof search failed (not a student error)
+
+
+class Stage(StrEnum):
+    """What the verifier is doing with a step right now (shown live in the UI)."""
+
+    FORMALIZING = "formalizing"  # the LLM is translating it into Lean
+    PROVING = "proving"  # Lean is looking for a proof and for a refutation
+    COUNTEREXAMPLES = "counterexamples"  # testing concrete values that might break it
+    DONE = "done"
 
 
 @dataclass(frozen=True)
@@ -37,15 +47,31 @@ class StatementCheck:
 
 
 @dataclass
+class Definition:
+    """A name the student introduces, e.g. "let d = a - b" -> Definition("d", "ℝ", "a - b").
+
+    In Lean it becomes a variable plus its defining equation, ``(d : ℝ) (d_def : d = a - b)``,
+    so every later step can use ``d`` and tactics can use ``d_def``.
+    """
+
+    name: str
+    type: str
+    value: str
+
+
+@dataclass
 class FormalStep:
     """One student step translated into Lean by the LLM."""
 
     number: int
-    kind: str  # "claim" (something Lean can check) or "note" (heading, case label…)
+    # "claim": something Lean can check; "note": nothing to check (heading, case label…);
+    # "failed": a claim we could not turn into valid Lean (so it can never count as checked)
+    kind: str
     prop: str = ""  # Lean proposition, for claims
     proof: str = ""  # the LLM's tactic attempt; may be empty
     counterexample: dict[str, str] = field(default_factory=dict)  # variable -> value
-    note: str = ""  # why a step is a note, or why it was rejected
+    note: str = ""  # why a step is a note, or why its translation failed
+    defines: list[Definition] = field(default_factory=list)  # names this step introduces
 
 
 @dataclass
@@ -54,6 +80,7 @@ class StepReport:
     verdict: Verdict
     feedback: str
     lean: str = ""  # the Lean proposition that was checked
+    counterexample: dict[str, str] = field(default_factory=dict)  # values Lean checked
 
 
 @dataclass
@@ -61,8 +88,9 @@ class Report:
     statement: FormalStatement
     steps: list[StepReport]
     conclusion: StepReport  # do the steps reach the official statement?
-    proof_verified: bool  # the whole theorem compiled with no sorry
-    lean_source: str  # the exact file Lean checked, for transparency
+    proof_verified: bool  # every claim and the conclusion were proved by Lean
+    lean_source: str  # a standalone .lean file reproducing the whole check
+    formal_steps: list[FormalStep] = field(default_factory=list)  # reused by "re-verify"
 
 
 def save_statement(path: Path, check: StatementCheck) -> None:
@@ -86,3 +114,18 @@ def load_report(path: Path) -> dict | None:
     if not path.exists():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def step_report_from_dict(data: dict) -> StepReport:
+    return StepReport(
+        number=data["number"],
+        verdict=Verdict(data["verdict"]),
+        feedback=data["feedback"],
+        lean=data.get("lean", ""),
+        counterexample=data.get("counterexample") or {},
+    )
+
+
+def formal_step_from_dict(data: dict) -> FormalStep:
+    defines = [Definition(**d) for d in data.get("defines") or []]
+    return FormalStep(**{**data, "defines": defines})

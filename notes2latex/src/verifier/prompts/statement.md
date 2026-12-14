@@ -13,6 +13,7 @@ The theorem will be `theorem problem <binders> : <goal>`.
 - **Types:** "integer" → `ℤ`, "natural number" or "non-negative integer" → `ℕ`, "real" → `ℝ`, "rational" → `ℚ`. Encode "positive integer" as `(n : ℕ) (hn : 0 < n)` or `(n : ℤ) (hn : 0 < n)`, whichever is closer to the problem.
 - **Binders:** list all variables first, then all hypotheses, each in round brackets `( )`. No `{ }` or `[ ]` binders. Give hypotheses short names such as `h1` or `ha`. Never use the names `s1`, `s2`, … because they are reserved for the solution's steps.
 - **Mathlib vocabulary:** `Even n`, `Odd n`, `Nat.Prime p`, `a ∣ b`, `a % m = r`, `Int.gcd a b`, `|x|`, `Real.sqrt x`, `∑ i ∈ Finset.range n, f i`.
+- **Powers and roots:** use natural-number exponents (`x ^ 3`), never real powers such as `x ^ (1/3 : ℝ)`. A cube root `y = ∛x` is better stated through `y ^ 3 = x`; a square root is `Real.sqrt x`.
 - **Single line:** `binders` and `goal` must each be one line, with no comments and no `sorry`.
 - If the problem asks to "find" or "determine" something, state the property that the answer must satisfy as faithfully as you can.
 
