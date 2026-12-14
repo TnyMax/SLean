@@ -1,0 +1,34 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Environment variables
+.env
+
+# Output directories
+output/
+
+# Data / runtime state
+data/
+
+# Test PDFs
+*.pdf
+
+# E2E screenshots
+e2e-*.png
+
+# Playwright MCP logs
+.playwright-mcp/
+
+# Frontend build artifacts
+frontend/node_modules/
+frontend/dist/
+.claude/worktrees/
+docker-compose.override.yml
