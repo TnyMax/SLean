@@ -19,6 +19,9 @@ Five kinds of request:
 import json
 import re
 from pathlib import Path
+from time import perf_counter
+
+from verifier.timings import record
 
 from jinja2 import BaseLoader, Environment
 
@@ -44,6 +47,7 @@ async def formalize_statement(
 ) -> FormalStatement:
     data = await _ask_json(
         config,
+        "statement",
         _prompt("statement", previous=previous),
         f"<problem>\n{problem}\n</problem>",
         statement=True,
@@ -61,6 +65,7 @@ async def formalize_steps(
     numbered = "\n".join(f"Step {s.number}: {s.latex}" for s in steps)
     data = await _ask_json(
         config,
+        "steps",
         _prompt("steps", signature=statement.signature(), earlier=earlier or []),
         f"<steps>\n{numbered}\n</steps>",
     )
@@ -91,6 +96,7 @@ async def repair_steps(
     ]
     data = await _ask_json(
         config,
+        "repair",
         _prompt("repair", signature=statement.signature()),
         json.dumps({"steps": broken}, ensure_ascii=False),
     )
@@ -110,7 +116,8 @@ def _targets(statement: FormalStatement, formal: list[FormalStep], numbers: set[
             "claim": f.prop,
             "context": step_context(statement, scope_of(formal, f.number)),
         }
-        for f in formal if f.number in numbers and f.kind == "claim"
+        for f in formal
+        if f.number in numbers and f.kind == "claim"
     ]
 
 
@@ -120,7 +127,9 @@ async def propose_hints(
     targets = _targets(statement, formal, numbers)
     if not targets:
         return {}
-    data = await _ask_json(config, _prompt("hints"), json.dumps({"steps": targets}, ensure_ascii=False))
+    data = await _ask_json(
+        config, "hints", _prompt("hints"), json.dumps({"steps": targets}, ensure_ascii=False)
+    )
     hints = {}
     for item in data.get("steps") or []:
         if not isinstance(item, dict):
@@ -142,6 +151,7 @@ async def propose_counterexamples(
         return {}
     data = await _ask_json(
         config,
+        "falsify",
         _prompt("falsify", signature=statement.signature(), max_candidates=MAX_CANDIDATES),
         json.dumps({"steps": targets}, ensure_ascii=False),
     )
@@ -307,7 +317,12 @@ def _parse_llm_json(raw: str) -> dict | list:
 
 
 async def _ask_json(
-    config: AgentConfig, system_prompt: str, user_content: str, *, statement: bool = False
+    config: AgentConfig,
+    kind: str,
+    system_prompt: str,
+    user_content: str,
+    *,
+    statement: bool = False,
 ) -> dict:
     request = [
         {"role": "system", "content": system_prompt},
@@ -316,13 +331,17 @@ async def _ask_json(
     messages = request
     retries = 0
     while True:
-        raw = await acompletion(
-            model=config.model,
-            messages=messages,
-            temperature=config.temperature,
-            max_tokens=config.max_tokens,
-            api_key=config.api_key,
-        )
+        start = perf_counter()
+        try:
+            raw = await acompletion(
+                model=config.model,
+                messages=messages,
+                temperature=config.temperature,
+                max_tokens=config.max_tokens,
+                api_key=config.api_key,
+            )
+        finally:
+            record(config.output_dir, "llm", kind, start, False)
         try:
             data = _parse_llm_json(raw)
             if isinstance(data, dict):

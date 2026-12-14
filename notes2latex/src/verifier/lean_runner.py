@@ -20,6 +20,10 @@ import signal
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
+
+from verifier.lean_cache import Check
+from verifier.timings import record
 
 
 class LeanUnavailableError(RuntimeError):
@@ -78,13 +82,35 @@ async def run_lean(source: str, file_path: Path, project_dir: Path, timeout: flo
             "Set NOTES2LATEX_LEAN_PROJECT_DIR to your lean_verifier folder."
         )
 
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    file_path.write_text(source, encoding="utf-8")
+    check = Check(source, project_dir)
+    hits = [LeanMessage(*entry) for entry in check.hits]
+    output = file_path.parent.parent
+    start = perf_counter()
+    if not check.source and source:
+        record(output, "cache", file_path.name, start, False)
+        return LeanRun(hits, False, "")
+
     env = lean_environment()
     lake = shutil.which("lake", path=env["PATH"])
     if lake is None:
+        record(output, "lean", file_path.name, start, False)
         raise LeanUnavailableError("'lake' not found. Install Lean with elan.")
+    if check.source != source:
+        file_path = file_path.with_suffix(".pending.lean")
+        file_path.write_text(check.source, encoding="utf-8")
+    try:
+        run = await _cli(lake, file_path, project_dir, env, timeout)
+    finally:
+        record(output, "lean", file_path.name, start, True)
+    if not run.timed_out:
+        check.save(run.messages)
+    run.messages.extend(hits)
+    return run
 
-    file_path.parent.mkdir(parents=True, exist_ok=True)
-    file_path.write_text(source, encoding="utf-8")
+
+async def _cli(lake, file_path, project_dir, env, timeout) -> LeanRun:
     command = [lake, "env", "lean", "--json", str(file_path.resolve())]
 
     # A plain thread instead of asyncio subprocesses, which some Windows event loops lack.
@@ -94,7 +120,7 @@ async def run_lean(source: str, file_path: Path, project_dir: Path, timeout: flo
     messages = parse_messages(stdout)
     output = stdout + stderr
 
-    if not timed_out and returncode != 0 and not messages:
+    if not timed_out and returncode != 0 and not any(m.severity == "error" for m in messages):
         raise LeanUnavailableError(f"Lean did not run: {output.strip()[-500:]}")
     if any(m.severity == "error" and m.line == 1 for m in messages):
         raise LeanUnavailableError(

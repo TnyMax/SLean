@@ -56,6 +56,7 @@ from verifier.models import (
     formal_step_from_dict,
     step_report_from_dict,
 )
+from verifier.timings import summary
 from verifier.verdicts import (
     Outcome,
     all_steps_proved,
@@ -120,8 +121,9 @@ async def verify_solution(
     config: AgentConfig,
     lean: LeanSettings,
     on_stage: StageCallback | None = None,
+    translated: list[FormalStep] | None = None,
 ) -> Report:
-    return await _verify(statement, steps, config, lean, on_stage, earlier=[], earlier_reports=[])
+    return await _verify(statement, steps, config, lean, on_stage, [], [], translated)
 
 
 async def reverify_from(
@@ -155,6 +157,7 @@ async def _verify(
     on_stage: StageCallback | None,
     earlier: list[FormalStep],
     earlier_reports: list[StepReport],
+    translated: list[FormalStep] | None = None,
 ) -> Report:
     done = {f.number for f in earlier}
     todo = [s for s in steps if s.number not in done]
@@ -163,7 +166,9 @@ async def _verify(
     await stages.set(numbers, Stage.FORMALIZING)
 
     # a + b. Translate, then make sure every translation is valid Lean.
-    new = await formalize_steps(statement, todo, config, earlier=earlier)
+    new = translated
+    if new is None:
+        new = await formalize_steps(statement, todo, config, earlier=earlier)
     formal = await _repair_invalid(statement, steps, [*earlier, *new], numbers, config, lean)
     claims = {f.number for f in formal if f.number in numbers and f.kind == "claim"}
     await stages.set(numbers - claims, Stage.DONE)
@@ -199,6 +204,7 @@ async def _verify(
         if reports[n].verdict == Verdict.UNDECIDED
         and not (outcomes.get(f"step_{n}") or Outcome(False, None, None)).header_error
     }
+    hints = {}
     if undecided:
         await stages.set(undecided, Stage.COUNTEREXAMPLES)
         candidates, hints = await _candidates(statement, formal, undecided, config, lean)
@@ -206,17 +212,20 @@ async def _verify(
         if hints:
             for n, hint in hints.items():
                 by_number[n].proof = hint
-            # Rebuild the chain too, so a successful hint can certify the whole solution.
-            forward = build_verification_file(statement, formal, frozenset(forward_parts), claims)
-            retry.append((forward, lean.work_dir / "verify.lean"))
-        witnesses, assignments = build_counterexample_file(statement, formal, candidates, refute)
+            hinted = build_verification_file(
+                statement, formal, frozenset({FOLLOWS, CONCLUSION}), set(hints)
+            )
+            retry.append((hinted, lean.work_dir / "hints.lean"))
+        witnesses, assignments = build_counterexample_file(statement, formal, candidates)
         if assignments:
-            retry.append((witnesses, refute_path))
+            retry.append((witnesses, lean.work_dir / "candidates.lean"))
             values.update(assignments)
         if retry:
             runs = await run_lean_files(
                 [(file.source, path) for file, path in retry],
-                lean.project_dir, lean.timeout, lean.workers,
+                lean.project_dir,
+                lean.timeout,
+                lean.workers,
             )
             for (file, _), run in zip(retry, runs):
                 timed_out |= run.timed_out
@@ -236,6 +245,20 @@ async def _verify(
     conclusion = judge_conclusion(outcomes)
     problem = outcomes.get("problem")
     assumptions = [prop for f in formal for prop in f.assumes]
+    # The final theorem references the original proofs by name. Only rebuild that
+    # dependency chain if hints actually unlocked a possible whole-proof certificate.
+    if (
+        hints
+        and problem
+        and not problem.proved
+        and whole_proof_verified(formal, step_reports, conclusion)
+    ):
+        chain = build_verification_file(statement, formal, frozenset(forward_parts), claims)
+        run = await run_lean(
+            chain.source, lean.work_dir / "chain.lean", lean.project_dir, lean.timeout
+        )
+        problem = read_outcomes(chain, run)["problem"]
+    summary(lean.work_dir.parent)
     return Report(
         statement=statement,
         steps=step_reports,
@@ -264,19 +287,16 @@ async def _repair_invalid(
     """
     bad: dict[int, str] = {}
     for attempt in range(REPAIR_ATTEMPTS + 1):
-        checks = [
-            build_typecheck_file(statement, formal, only=f.number)
-            for f in formal if f.number in numbers and (f.kind == "claim" or f.defines or f.assumes)
-        ]
-        if not checks:
+        check = build_typecheck_file(statement, formal, numbers)
+        if not check.declarations:
             return formal
-        runs = await run_lean_files(
-            [(c.source, lean.work_dir / f"typecheck_{c.declarations[0].step}.lean") for c in checks],
-            lean.project_dir, lean.timeout, lean.workers,
+        run = await run_lean(
+            check.source, lean.work_dir / "typecheck.lean", lean.project_dir, lean.timeout
         )
-        bad = {}
-        for check, run in zip(checks, runs):
-            bad.update(typecheck_errors(check, run))
+        # An interrupted batch does not mean Lean rejected every translation.
+        bad = typecheck_errors(check, run)
+        if run.timed_out:
+            break  # Leave unchecked translations undecided. Never send them for repair.
         if not bad or attempt == REPAIR_ATTEMPTS:
             break
         logger.info("Repairing translations of steps %s", sorted(bad))
