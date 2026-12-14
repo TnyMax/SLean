@@ -19,6 +19,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import PlainTextResponse
+from sqlalchemy import update
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from agent.config import AgentConfig
@@ -127,6 +128,57 @@ async def confirm_statement(
     _clear_progress(job_id)
     asyncio.create_task(_verify(job_id, statement, steps, _agent_config(body.config, job_id)))
     return _statement_response(locked)
+
+
+@router.post("/{job_id}/reverify-all", response_model=JobResponse)
+async def reverify_all(
+    job_id: str,
+    body: ConvertRequest,
+    session: AsyncSession = Depends(get_session),
+) -> JobResponse:
+    """Start from the stored text and latest confirmed edits, without OCR or old verdicts."""
+    repo = JobRepository(session)
+    job = await _require(repo, job_id)
+    if job.status != JobStatus.COMPLETED:
+        raise HTTPException(409, "Wait for the current run to finish")
+    problem = job.problem_statement
+    path = _output_dir(job_id) / CONFIRMED_STEPS_FILENAME
+    if not problem.strip() or not path.is_file() or not (steps := load_steps(path)):
+        raise HTTPException(400, "A saved problem and confirmed steps are required")
+    config = _agent_config(body, job_id)
+    # Reserve the job before touching any files, even for requests from different tabs.
+    result = await session.execute(
+        update(Job)
+        .where(Job.id == job_id, Job.status == JobStatus.COMPLETED)
+        .values(status=JobStatus.FORMALIZING, error_message=None)
+    )
+    if result.rowcount != 1:
+        raise HTTPException(409, "Another run has already started")
+    await session.commit()
+    asyncio.create_task(_reverify_all(job_id, problem, steps, config))
+    return _build_job_response(await repo.get(job_id))
+
+
+async def _reverify_all(job_id: str, problem: str, steps: list[Step], config: AgentConfig) -> None:
+    output = _output_dir(job_id)
+    try:
+        lean = _lean_settings(job_id)
+        _clear_progress(job_id)
+        for path in lean.work_dir.glob("*.lean"):
+            path.unlink()
+        (output / REPORT_FILENAME).unlink(missing_ok=True)
+        (output / STATEMENT_FILENAME).unlink(missing_ok=True)
+        check = await formalize_problem(problem, config, lean)
+        check.locked = check.compiles
+        save_statement(output / STATEMENT_FILENAME, check)
+        if not check.compiles:
+            await _set_status(job_id, JobStatus.AWAITING_STATEMENT, "Lean rejected the new statement")
+            return
+        await _set_status(job_id, JobStatus.VERIFYING)
+        await _verify(job_id, check.statement, steps, config)
+    except Exception as exc:
+        logger.exception("Full re-verification failed for job %s", job_id)
+        await _set_status(job_id, JobStatus.CONFIRMED, f"Re-verification failed: {exc}")
 
 
 @router.post("/{job_id}/reverify", response_model=JobResponse)
@@ -295,7 +347,9 @@ def _progress_writer(job_id: str):
 
     async def write(stages: dict[int, Stage]) -> None:
         payload = {"stages": {str(n): stage.value for n, stage in sorted(stages.items())}}
-        path.write_text(json.dumps(payload), encoding="utf-8")
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(payload), encoding="utf-8")
+        temp.replace(path)
 
     return write
 
