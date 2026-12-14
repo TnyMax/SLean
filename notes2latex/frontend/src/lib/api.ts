@@ -203,6 +203,10 @@ export async function getProgress(
   return res.json();
 }
 
+export function reverifyAll(jobId: string): Promise<JobResponse> {
+  return postJson(`/jobs/${jobId}/reverify-all`, llmConfig());
+}
+
 /** Replace one step and verify it and every later step again. */
 export function reverifyFrom(
   jobId: string,
