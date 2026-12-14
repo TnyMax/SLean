@@ -193,3 +193,25 @@ async def test_reverify_is_refused_before_a_report_exists(client):
         f"/api/v1/jobs/{job_id}/reverify", json={"from_step": 1, "latex": "x"}
     )
     assert response.status_code == 409
+
+
+async def test_reverify_all_uses_saved_inputs(client, tmp_path):
+    job_id = await _completed_job(client)
+    output = tmp_path / "data" / "jobs" / job_id / "output"
+    stale = output / "lean" / "obsolete.lean"
+    stale.write_text("stale")
+    saved = (output / "confirmed_steps.json").read_bytes()
+    llm = AsyncMock(side_effect=[json.dumps(STATEMENT), json.dumps(STEPS)])
+    with (
+        patch("agent.graph.transcribe_text", new_callable=AsyncMock) as ocr,
+        patch("verifier.formalize.acompletion", llm),
+    ):
+        response = await client.post(f"/api/v1/jobs/{job_id}/reverify-all", json={})
+        assert response.status_code == 200
+        assert (await _wait(client, job_id, "completed"))["has_report"]
+        ocr.assert_not_called()
+    assert not stale.exists() and saved == (output / "confirmed_steps.json").read_bytes()
+    assert llm.call_count == 2
+    assert "Prove n^2 + n is even." in llm.call_args_list[0].kwargs["messages"][1]["content"]
+    progress = await client.get(f"/api/v1/jobs/{job_id}/verification/progress")
+    assert progress.json()["stages"] == {"1": "done", "2": "done"}
