@@ -17,13 +17,13 @@ Five kinds of request:
 """
 
 import json
+import re
 from pathlib import Path
 
 from jinja2 import BaseLoader, Environment
 
 from agent.config import AgentConfig
 from agent.utils.steps import Step
-from agent.utils.text import strip_code_fences
 from clients.llm.client import acompletion
 from verifier.lean_source import UnsafeLeanError, check_fragment, check_name, scope_of, step_context
 from verifier.models import Definition, FormalStatement, FormalStep, StatementCheck
@@ -46,6 +46,7 @@ async def formalize_statement(
         config,
         _prompt("statement", previous=previous),
         f"<problem>\n{problem}\n</problem>",
+        statement=True,
     )
     return FormalStatement(binders=str(data.get("binders", "")), goal=str(data.get("goal", "")))
 
@@ -231,19 +232,121 @@ def _int(value: object) -> int | None:
         return None
 
 
-async def _ask_json(config: AgentConfig, system_prompt: str, user_content: str) -> dict:
-    text = await acompletion(
-        model=config.model,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content},
-        ],
-        temperature=config.temperature,
-        max_tokens=config.max_tokens,
-        api_key=config.api_key,
-    )
-    text = strip_code_fences(text)
-    start, end = text.find("{"), text.rfind("}")
-    if start == -1 or end == -1:
-        raise ValueError("The model did not return JSON")
-    return json.loads(text[start : end + 1])
+# These TeX commands start with valid JSON control escapes (e.g. form feed in \frac).
+_TEX_ESCAPE = re.compile(
+    r"\\(?:frac|forall|begin|beta|binom|boxed|bar|big|neq?|notin|nabla|right|rho|"
+    r"rightarrow|rangle|text|times|theta|to|tan|tfrac|triangle)\b"
+)
+_JSON_ESCAPE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})')
+_FIELD = re.compile(r'\s*"[^"]*"\s*:')
+_NEXT_TOKEN = re.compile(r"\s*(\S|$)")
+_JSON_RETRIES = 2
+
+
+def _parse_llm_json(raw: str) -> dict | list:
+    """Extract one response and repair common syntax slips without editing Lean punctuation."""
+    text = raw.strip()
+    if not text.startswith(("{", "[")):
+        fence = re.search(r"```(?:json)?\s*([\[{].*?)```", raw, re.I | re.S)
+        if fence:
+            text = fence[1]
+    start = re.search(r"[\[{]", text)
+    if not start:
+        raise json.JSONDecodeError("Expected a JSON object or array", text, 0)
+
+    out: list[str] = []
+    stack: list[str] = []
+    in_string = key = False
+    previous = ""
+    i = start.start()
+    while i < len(text):
+        char = text[i]
+        i += 1
+        if in_string:
+            if char == "\\":
+                escape = _JSON_ESCAPE.match(text, i - 1)
+                if escape and not _TEX_ESCAPE.match(text, i - 1):
+                    out.append(escape[0])
+                    i = escape.end()
+                else:
+                    out.append("\\\\")
+                continue
+            if char == '"':
+                # A key ends before a colon. A value ends before a separator or
+                # closing bracket. Leave missing field separators for the retry.
+                token = _NEXT_TOKEN.match(text, i)
+                after = token[1]
+                closes = key or after in ",}]" or bool(_FIELD.match(text, i))
+                if stack[-1] == "[" and after == '"' and token.start(1) > i:
+                    closes = True  # ambiguous adjacent array items require a retry
+                if after == "," and stack[-1] == "{":
+                    # Quoted phrases such as 'use "ring", then simplify' contain commas.
+                    closes = _NEXT_TOKEN.match(text, token.end())[1] in '"}'
+                if not closes:
+                    out.append('\\"')
+                    continue
+                in_string = False
+                previous = '"'
+        elif not char.isspace():
+            if char == '"':
+                in_string = True
+                key = stack[-1] == "{" and previous in "{,"
+            elif char in "[{":
+                stack.append(char)
+            elif char in "]}":
+                stack.pop()
+                if not stack:
+                    out.append(char)
+                    break
+            elif char == "," and _NEXT_TOKEN.match(text, i)[1] in "]}":
+                if previous not in "[{,:":
+                    continue
+            previous = char
+        out.append(char)
+    return json.loads("".join(out), strict=False)
+
+
+async def _ask_json(
+    config: AgentConfig, system_prompt: str, user_content: str, *, statement: bool = False
+) -> dict:
+    request = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
+    ]
+    messages = request
+    retries = 0
+    while True:
+        raw = await acompletion(
+            model=config.model,
+            messages=messages,
+            temperature=config.temperature,
+            max_tokens=config.max_tokens,
+            api_key=config.api_key,
+        )
+        try:
+            data = _parse_llm_json(raw)
+            if isinstance(data, dict):
+                return data
+            if not all(isinstance(item, dict) for item in data):
+                raise json.JSONDecodeError("Expected an array of objects", raw, 0)
+            if statement:
+                if len(data) != 1:
+                    raise json.JSONDecodeError("Expected one problem statement", raw, 0)
+                return data[0]
+            return {"steps": data}
+        except json.JSONDecodeError as exc:
+            if retries == _JSON_RETRIES:
+                raise
+            retries += 1
+            messages = [
+                *request,
+                {"role": "assistant", "content": raw},
+                {
+                    "role": "user",
+                    "content": (
+                        f"JSON parsing failed: {exc}. Return only the complete corrected "
+                        "response as strictly valid RFC 8259 JSON. Escape double quotes and "
+                        "backslashes inside strings. No markdown, prose or trailing commas."
+                    ),
+                },
+            ]

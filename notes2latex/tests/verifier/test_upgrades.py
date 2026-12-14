@@ -616,3 +616,83 @@ async def test_real_mathlib_witness_and_root(tmp_path):
     file = build_typecheck_file(A1, [FormalStep(1, "claim", f"{root} ≤ 10")])
     run = await run_lean(file.source, tmp_path / "root.lean", project, 120)
     assert not run.timed_out and not any(m.severity == "error" for m in run.messages), run.output
+
+
+class TestLLMJson:
+    def test_repairs_fenced_nested_json(self):
+        from verifier.formalize import _parse_llm_json
+
+        raw = r'''Here is the result [draft]
+```json
+{"steps": [{"note": "Use "ring", then "simp" here", "prop": "\frac{1}{2} \le x",},],}
+```
+Done.'''
+        assert _parse_llm_json(raw) == {
+            "steps": [{"note": 'Use "ring", then "simp" here', "prop": r"\frac{1}{2} \le x"}]
+        }
+
+    def test_tex_form_feed_is_preserved_even_if_json_is_parseable(self):
+        from verifier.formalize import _parse_llm_json
+
+        assert _parse_llm_json(r'{"goal":"\frac{a}{b}"}')["goal"] == r"\frac{a}{b}"
+
+    def test_array_with_prose_and_literal_punctuation(self):
+        from verifier.formalize import _parse_llm_json
+
+        raw = 'Answer: [{"note":"literal ,} and ,] inside a string",},] more {text}'
+        assert _parse_llm_json(raw) == [{"note": "literal ,} and ,] inside a string"}]
+
+    def test_preserves_escaped_strings_and_raw_newlines(self):
+        from verifier.formalize import _parse_llm_json
+
+        data = {"note": 'say "hi"\\n\n\t', "latex": r"\frac{x}{y}", "symbol": "ℝ"}
+        assert _parse_llm_json(json.dumps(data)) == data
+        assert _parse_llm_json('{"note":"a\nb"}') == {"note": "a\nb"}
+
+    async def test_recovers_on_second_retry(self):
+        from verifier.formalize import formalize_steps
+
+        replies = ['{"steps": [1 2]}', '{"steps": }', '[{"kind":"claim","prop":"a ≤ b"}]']
+        llm = AsyncMock(side_effect=replies)
+        with patch("verifier.formalize.acompletion", llm):
+            steps = await formalize_steps(REAL, _steps(1), AgentConfig())
+        assert steps[0].prop == "a ≤ b"
+        assert llm.await_count == 3
+        original = llm.call_args_list[0].kwargs["messages"]
+        for i, error in enumerate(("Expecting ',' delimiter", "Expecting value"), 1):
+            messages = llm.call_args_list[i].kwargs["messages"]
+            assert messages[:2] == original
+            assert messages[-2]["content"] == replies[i - 1]
+            prompt = messages[-1]["content"]
+            assert error in prompt and "RFC 8259" in prompt
+            assert "quotes" in prompt and "backslashes" in prompt
+
+    async def test_stops_after_two_retries(self):
+        import pytest
+
+        from verifier.formalize import formalize_statement
+
+        llm = AsyncMock(side_effect=["no JSON", '{"goal":', '{"goal": }'])
+        with patch("verifier.formalize.acompletion", llm), pytest.raises(
+            json.JSONDecodeError, match="Expecting value"
+        ):
+            await formalize_statement("test", AgentConfig())
+        assert llm.await_count == 3
+
+    async def test_local_repair_avoids_extra_request(self):
+        from verifier.formalize import formalize_statement
+
+        llm = AsyncMock(return_value=r'[{"binders":"(x : ℝ)", "goal":"x \le 1",},]')
+        with patch("verifier.formalize.acompletion", llm):
+            statement = await formalize_statement("test", AgentConfig())
+        assert statement.goal == r"x \le 1"
+        llm.assert_awaited_once()
+
+    def test_missing_separator_is_not_absorbed_into_a_string(self):
+        import pytest
+
+        from verifier.formalize import _parse_llm_json
+
+        for raw in ['{"goal":"x" "binders":"y"}', '["x" "y"]']:
+            with pytest.raises(json.JSONDecodeError):
+                _parse_llm_json(raw)
