@@ -32,6 +32,7 @@ import {
   getSteps,
   leanDownloadUrl,
   markdownDownloadUrl,
+  reverifyAll,
   reverifyFrom,
   startFormalization,
 } from "@/lib/api";
@@ -245,9 +246,10 @@ function StepRow({
 }
 
 /** Download the checked Lean file (open it in VS Code) or a Markdown summary. */
-function Downloads({ jobId }: { jobId: string }) {
+function Downloads({ jobId, children }: { jobId: string; children: React.ReactNode }) {
   return (
     <div className="flex flex-wrap gap-2">
+      {children}
       <Button variant="outline" asChild>
         <a href={leanDownloadUrl(jobId)} download>
           <Download className="mr-2 h-4 w-4" />
@@ -444,14 +446,16 @@ export function VerificationView({
 
   useEffect(() => {
     if (status === "confirmed" || status === "formalizing") return;
+    let active = true;
     getStatement(jobId)
-      .then(setStatement)
-      .catch(() => setStatement(null));
+      .then((value) => active && setStatement(value))
+      .catch(() => active && setStatement(null));
     if (status === "completed") {
       getReport(jobId)
-        .then(setReport)
-        .catch(() => setReport(null));
+        .then((value) => active && setReport(value))
+        .catch(() => active && setReport(null));
     }
+    return () => { active = false; };
   }, [jobId, status]);
 
   const translate = useCallback(() => {
@@ -473,6 +477,31 @@ export function VerificationView({
     report?.steps.find((s) => s.number === n);
   const shownError = actionError || errorMessage;
 
+  const [restarting, setRestarting] = useState(false);
+  const restart = async () => {
+    if (restarting) return;
+    setRestarting(true);
+    setActionError("");
+    try {
+      await reverifyAll(jobId);
+      setStages({});
+      setReport(null);
+      setStatement(null);
+      onStatusChange("formalizing");
+    } catch (err) {
+      setActionError(message(err));
+    } finally {
+      setRestarting(false);
+    }
+  };
+
+  const restartButton = finished && (
+    <Button onClick={restart} disabled={restarting}>
+      <RotateCcw className="mr-2 h-4 w-4" />
+      {restarting ? "Restarting…" : "Re-verify entire problem"}
+    </Button>
+  );
+
   const reverify = async (fromStep: number, latex: string) => {
     await reverifyFrom(jobId, fromStep, latex);
     setStages({});
@@ -483,11 +512,12 @@ export function VerificationView({
     <div className="space-y-4">
       <Card>
         <CardHeader>
-          <CardTitle className="flex items-center gap-2">
+          <CardTitle className="flex flex-wrap items-center gap-2">
             {(status === "verifying" || status === "completed") && (
               <Lock className="h-4 w-4" />
             )}
-            Formal problem statement (Lean 4)
+            <span className="flex-1">Formal problem statement (Lean 4)</span>
+            {restartButton}
           </CardTitle>
           <CardDescription>
             {review && <MathPreview latex={review.problem_statement} />}
@@ -573,7 +603,7 @@ export function VerificationView({
         </CardContent>
       </Card>
 
-      {report && status === "completed" && <Downloads jobId={jobId} />}
+      {report && status === "completed" && <Downloads jobId={jobId}>{restartButton}</Downloads>}
 
       {report && (
         <details className="rounded-md border p-3">
