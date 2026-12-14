@@ -39,6 +39,7 @@ from core.logger import get_logger
 from db.engine import engine, get_session
 from db.models import Job, JobStatus
 from db.repository import JobRepository
+from verifier import speculation
 from verifier.lean_runner import LeanUnavailableError, default_workers
 from verifier.markdown_report import report_to_markdown
 from verifier.models import (
@@ -82,6 +83,7 @@ async def start_formalization(
     problem = job.problem_statement
     if not problem.strip():  # e.g. a job created before the problem box existed
         raise HTTPException(400, "This job has no official problem statement to formalize")
+    speculation.discard(job_id)
     await repo.set_status(job_id, JobStatus.FORMALIZING)
     asyncio.create_task(_formalize(job_id, problem, _agent_config(body, job_id)))
     return _build_job_response(await repo.get(job_id))
@@ -109,6 +111,9 @@ async def confirm_statement(
 
     statement = FormalStatement(binders=body.binders.strip(), goal=body.goal.strip())
     saved = load_statement(_output_dir(job_id) / STATEMENT_FILENAME)
+
+    if saved and saved.statement != statement:
+        speculation.discard(job_id)
 
     # Lean re-checks the statement only if the student changed it (or it never compiled).
     if not (saved and saved.compiles and saved.statement == statement):
@@ -162,6 +167,7 @@ async def reverify_all(
 async def _reverify_all(job_id: str, problem: str, steps: list[Step], config: AgentConfig) -> None:
     output = _output_dir(job_id)
     try:
+        speculation.discard(job_id)
         lean = _lean_settings(job_id)
         _clear_progress(job_id)
         for path in lean.work_dir.glob("*.lean"):
@@ -172,7 +178,9 @@ async def _reverify_all(job_id: str, problem: str, steps: list[Step], config: Ag
         check.locked = check.compiles
         save_statement(output / STATEMENT_FILENAME, check)
         if not check.compiles:
-            await _set_status(job_id, JobStatus.AWAITING_STATEMENT, "Lean rejected the new statement")
+            await _set_status(
+                job_id, JobStatus.AWAITING_STATEMENT, "Lean rejected the new statement"
+            )
             return
         await _set_status(job_id, JobStatus.VERIFYING)
         await _verify(job_id, check.statement, steps, config)
@@ -262,6 +270,9 @@ async def _formalize(job_id: str, problem: str, config: AgentConfig) -> None:
     try:
         check = await formalize_problem(problem, config, _lean_settings(job_id))
         save_statement(_output_dir(job_id) / STATEMENT_FILENAME, check)
+        path = _output_dir(job_id) / CONFIRMED_STEPS_FILENAME
+        if check.compiles and path.is_file():
+            speculation.start(job_id, check.statement, load_steps(path), config)
         await _set_status(job_id, JobStatus.AWAITING_STATEMENT)
     except Exception as exc:
         logger.exception("Formalization failed for job %s", job_id)
@@ -272,8 +283,9 @@ async def _verify(
     job_id: str, statement: FormalStatement, steps: list[Step], config: AgentConfig
 ) -> None:
     try:
+        translated = await speculation.take(job_id, statement, steps, config)
         report = await verify_solution(
-            statement, steps, config, _lean_settings(job_id), _progress_writer(job_id)
+            statement, steps, config, _lean_settings(job_id), _progress_writer(job_id), translated
         )
         save_report(_output_dir(job_id) / REPORT_FILENAME, report)
         await _set_status(job_id, JobStatus.COMPLETED)
