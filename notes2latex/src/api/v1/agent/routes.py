@@ -149,6 +149,7 @@ async def create_job(
         dpi=req.dpi,
         preamble=req.preamble,
         output_dir=output_dir,
+        problem_statement=problem_statement,
     )
 
     # Create event store

@@ -10,6 +10,16 @@ You are transcribing a photo or scan of a student's handwritten olympiad solutio
 
 {{ step_rules }}
 
+{% if problem %}
+## The official problem
+
+The student is solving the problem below. Use it only to recognise a copied-out problem (mark it `% RESTATED`). Never use it to correct or complete what the student wrote.
+
+<problem>
+{{ problem }}
+</problem>
+{% endif %}
+
 ## Page context
 
 You are transcribing page {{ page_number }}. If previous pages are shown to you, continue with the next step and do not repeat earlier steps.

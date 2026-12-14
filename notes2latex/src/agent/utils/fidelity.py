@@ -14,7 +14,7 @@ fingerprint unchanged; turning -3 into 3, x^2 into x^3 or \\le into \\ge does no
 
 import re
 
-from agent.utils.steps import count_step_markers
+from agent.utils.steps import RESTATED_MARKER_RE, count_step_markers
 
 _COMMENT_RE = re.compile(r"(?<!\\)%.*$", re.MULTILINE)
 _LINE_BREAK_RE = re.compile(r"\\\\(\[[^\]]*\])?")  # \\ and \\[4pt]
@@ -58,11 +58,12 @@ def math_fingerprint(latex: str) -> list[str]:
 def fix_is_faithful(before: str, after: str) -> bool:
     """True if *after* differs from *before* only in LaTeX syntax.
 
-    Also requires that no ``% STEP`` marker and no ``% [UNCERTAIN: ...]`` flag was lost,
-    because the confirmation screen depends on both.
+    Also requires that no ``% STEP`` or ``% RESTATED`` marker and no ``% [UNCERTAIN: ...]``
+    flag was lost or added, because the confirmation screen depends on them.
     """
     return (
         math_fingerprint(before) == math_fingerprint(after)
         and count_step_markers(before) == count_step_markers(after)
+        and len(RESTATED_MARKER_RE.findall(before)) == len(RESTATED_MARKER_RE.findall(after))
         and before.count(_UNCERTAIN_FLAG) == after.count(_UNCERTAIN_FLAG)
     )

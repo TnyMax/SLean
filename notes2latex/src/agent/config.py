@@ -27,6 +27,7 @@ _SERIALIZABLE_FIELDS = frozenset(
         "compile_timeout",
         "output_dir",
         "preamble",
+        "problem_statement",
     }
 )
 
@@ -63,6 +64,9 @@ class AgentConfig:
     latex_engine: str = "pdflatex"
     compile_timeout: int = 60
 
+    # The official problem: lets the model and split_steps recognise a copied-out problem
+    problem_statement: str = ""
+
     # Document settings (loaded from files)
     preamble: str = field(default_factory=lambda: DEFAULT_PREAMBLE)
 
@@ -74,7 +78,7 @@ class AgentConfig:
     fix_errors_template: str = field(default_factory=lambda: _load_prompt("fix_errors"))
 
     # Metadata
-    name: str = "notes2latex"
+    name: str = "SLean"
     version: str = "0.1.0"
 
     def to_state_dict(self) -> dict:
@@ -109,12 +113,13 @@ class AgentConfig:
             page_number=page_number,
             open_envs=open_envs,
             step_rules=self.step_rules_template,
+            problem=self.problem_statement,
         )
 
     def render_transcribe_text_prompt(self) -> str:
         """Render the system prompt for converting a typed solution into LaTeX steps."""
         template = _jinja_env.from_string(self.transcribe_text_template)
-        return template.render(step_rules=self.step_rules_template)
+        return template.render(step_rules=self.step_rules_template, problem=self.problem_statement)
 
     def render_fix_errors_prompt(self) -> str:
         """Render the fix-errors system prompt from stored template."""

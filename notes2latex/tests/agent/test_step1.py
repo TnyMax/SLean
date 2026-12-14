@@ -128,3 +128,37 @@ class TestPipeline:
 
         mock_fix.assert_called_once()
         assert result["steps"][0]["latex"] == r"\( x = -3 \)"  # the student's minus survives
+
+
+class TestSmarterSplitting:
+    PROBLEM = r"Prove that \(n^2 + n\) is even for every integer \(n\)."
+
+    def test_marked_restatement_is_not_a_step(self):
+        body = (
+            "% RESTATED\nProve that $n^2+n$ is even.\nSolution.\n"
+            "% STEP\n\\( n^2 + n = n(n+1) \\)\n% STEP\nHence it is even."
+        )
+        steps = split_steps(body)
+        assert [s.latex for s in steps] == [r"\( n^2 + n = n(n+1) \)", "Hence it is even."]
+        assert [s.number for s in steps] == [1, 2]
+
+    def test_unmarked_copy_of_the_problem_is_dropped(self):
+        body = "% STEP\nProve that $n^2+n$ is even for every integer n.\n% STEP\n\\( n^2+n = n(n+1) \\)"
+        assert [s.latex for s in split_steps(body, self.PROBLEM)] == [r"\( n^2+n = n(n+1) \)"]
+
+    def test_a_real_first_step_is_kept(self):
+        body = "% STEP\n\\( n^2 + n = n(n+1) \\)\n% STEP\nHence even."
+        assert len(split_steps(body, self.PROBLEM)) == 2
+
+    def test_fix_may_not_drop_a_restated_marker(self):
+        before = "% RESTATED\nProve it.\n% STEP\n\\( a = b \\)"
+        assert not fix_is_faithful(before, before.replace("% RESTATED", "% STEP"))
+
+    def test_prompts_get_the_problem_and_the_new_rules(self):
+        config = AgentConfig(problem_statement=self.PROBLEM)
+        for prompt in (
+            config.render_transcribe_text_prompt(),
+            config.render_transcribe_prompt(1, []),
+        ):
+            assert self.PROBLEM in prompt
+            assert "% RESTATED" in prompt and "Setup stays with its first use" in prompt

@@ -80,3 +80,31 @@ async def test_input_validation(client):
         files={"files": ("page.png", b"not really a png", "image/png")},
     )
     assert both.status_code == 400
+
+
+async def test_reordered_merged_and_deleted_steps_are_saved_exactly(client):
+    """The confirmation screen sends the final list; the server stores exactly that order."""
+    transcribed = "% STEP\n\\( a \\)\n% STEP\n\\( b \\)\n% STEP\n\\( c \\)\n% STEP\nstray"
+    form = {"problem_statement": "Show c.", "typed_solution": "a b c"}
+    with (
+        patch("agent.graph.transcribe_text", new_callable=AsyncMock, return_value=transcribed),
+        patch("agent.graph.compile_latex", return_value=OK),
+    ):
+        job_id = (await client.post("/api/v1/jobs", data=form)).json()["job_id"]
+        await _wait_for_status(client, job_id, "awaiting_confirmation")
+
+    # The student swapped a and b, merged c into b, and deleted the stray line.
+    edited = [
+        {"page": 1, "latex": r"\( b \)" + "\n" + r"\( c \)"},
+        {"page": 1, "latex": r"\( a \)"},
+    ]
+    response = await client.post(f"/api/v1/jobs/{job_id}/confirm", json={"steps": edited})
+    assert [(s["number"], s["latex"]) for s in response.json()["steps"]] == [
+        (1, "\\( b \\)\n\\( c \\)"),
+        (2, r"\( a \)"),
+    ]
+    review = (await client.get(f"/api/v1/jobs/{job_id}/steps")).json()
+    assert review["confirmed"] and [s["latex"] for s in review["steps"]] == [
+        "\\( b \\)\n\\( c \\)",
+        r"\( a \)",
+    ]
