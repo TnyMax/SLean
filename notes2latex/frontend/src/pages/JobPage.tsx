@@ -713,7 +713,17 @@ export function JobPage() {
         )}
       {/* Jobs from before the Lean stage have no report: show the original result view */}
       {status === "completed" && job && !job.has_report && (
-        <ResultView job={job} />
+        <>
+          {job.problem_statement?.trim() && (
+            <VerificationView
+              jobId={job.job_id}
+              status="completed"
+              errorMessage={job.error_message}
+              onStatusChange={setStatus}
+            />
+          )}
+          <ResultView job={job} />
+        </>
       )}
       {status === "failed" && <FailedView errorMessage={errorMessage} />}
     </div>

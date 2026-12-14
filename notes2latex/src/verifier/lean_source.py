@@ -28,7 +28,7 @@ from itertools import combinations, permutations
 
 from verifier.models import Definition, FormalStatement, FormalStep
 
-HEADER = ["import Mathlib", "", "set_option maxHeartbeats 400000", ""]
+HEADER = ["import Mathlib", "", "set_option maxHeartbeats 1000000", ""]
 STANDARD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 
 # Parts of the verification file (see build_verification_file).
@@ -77,6 +77,8 @@ def check_fragment(text: str | None, what: str) -> str:
         raise UnsafeLeanError(f"{what} is empty")
     if "\n" in text or "\r" in text:
         raise UnsafeLeanError(f"{what} must be a single line")
+    if any(token in text for token in ("--", "/-", "-/", "#", "`")):
+        raise UnsafeLeanError(f"{what} contains a comment or command")
     if match := _FORBIDDEN.search(text):
         raise UnsafeLeanError(f"{what} contains forbidden Lean: {match.group(0)!r}")
     return text
@@ -211,7 +213,7 @@ def scope_of(steps: list[FormalStep], step_number: int, claims: bool = True) -> 
     return scope
 
 
-def _context(statement: FormalStatement, scope: Scope) -> str:
+def step_context(statement: FormalStatement, scope: Scope) -> str:
     """Binders for a step theorem: the problem's, then definitions, then hypotheses.
 
     Definitions come first because they only use the problem's variables (and earlier
@@ -285,7 +287,7 @@ def proof_tactics(statement: FormalStatement, scope: Scope, prop: str) -> tuple[
     hints = square_hints(hint_names(statement, scope))
     nl = f"nlinarith [{hints}]" if hints else "nlinarith"
     fold = "".join(f"(try rw [← {d.name}_def]); " for d in scope.definitions)
-    text = _context(statement, scope) + " " + prop
+    text = step_context(statement, scope) + " " + prop
 
     tactics = ["norm_num", "simp_all", "omega", "ring_nf", "linarith", "positivity"]
     tactics.append("(field_simp; ring_nf)")
@@ -380,7 +382,9 @@ def build_statement_check(statement: FormalStatement) -> str:
     return "\n".join([*HEADER, f"{statement.signature()} :=", "  by sorry", ""])
 
 
-def build_typecheck_file(statement: FormalStatement, steps: list[FormalStep]) -> LeanFile:
+def build_typecheck_file(
+    statement: FormalStatement, steps: list[FormalStep], only: int | None = None
+) -> LeanFile:
     """Is each translation valid Lean? Fast: no proof search, every proof is ``sorry``.
 
     Earlier *claims* are left out of the context on purpose, so one bad claim can't make
@@ -389,8 +393,10 @@ def build_typecheck_file(statement: FormalStatement, steps: list[FormalStep]) ->
     """
     builder = _FileBuilder()
     for step in steps:
+        if only is not None and step.number != only:
+            continue
         if step.kind == "claim" or step.defines or step.assumes:
-            context = _context(statement, scope_of(steps, step.number, claims=False))
+            context = step_context(statement, scope_of(steps, step.number, claims=False))
             goal = step.prop if step.kind == "claim" else "True"
             name = f"typecheck_{step.number}"
             builder.add(name, "typecheck", step.number, _theorem(name, context, goal), ["sorry"], axioms=False)  # fmt: skip
@@ -418,7 +424,7 @@ def build_verification_file(
         scope = scope_of(steps, n)
         if FOLLOWS in parts:
             tactics = proof_tactics(statement, scope, step.prop)
-            header = _theorem(f"step_{n}", _context(statement, scope), step.prop)
+            header = _theorem(f"step_{n}", step_context(statement, scope), step.prop)
             builder.add(f"step_{n}", FOLLOWS, n, header, [_first(step.proof, tactics)])
         if REFUTES in parts:
             # The LLM's own counterexample, if any; a step with no variables needs none.
@@ -430,7 +436,7 @@ def build_verification_file(
     everything = scope_of(steps, max((s.number for s in steps), default=0) + 1)
     if CONCLUSION in parts:
         tactics = proof_tactics(statement, everything, statement.goal)
-        header = _theorem("conclusion", _context(statement, everything), statement.goal)
+        header = _theorem("conclusion", step_context(statement, everything), statement.goal)
         builder.add("conclusion", CONCLUSION, 0, header, [_first("assumption", tactics)])
     if PROBLEM in parts:
         if any(s.assumes for s in steps):
@@ -450,23 +456,7 @@ def witness_theorem(
     step: FormalStep,
     values: dict[str, str],
 ) -> tuple[str, list[str]]:
-    """A theorem saying: at these values, everything the step may assume holds, and the
-    step's claim fails. Proving it shows the step does not follow.
-
-        theorem step_4_cex_1 :
-            let a : ℝ := 1/2
-            …
-            let d : ℝ := (a + b + c) / 3
-            (0 < a) ∧ … ∧ (wlog1-prop) ∧ (s2-prop) ∧ ¬ (claim) :=
-          by
-            dsimp only                  -- replace every let by its value
-            refine ⟨?_, …, ?_⟩          -- one goal per fact
-            · -- ha : 0 < a
-              first | (norm_num; done) | …
-
-    Every variable and definition is a ``let``, so no hypothesis is left unproved inside a
-    ``∀`` (which is why plugging values into ``¬ ∀ …`` fails in real Lean).
-    """
+    """Keep the conjunction in the theorem type and prove its facts in dependency order."""
     scope = scope_of(steps, step.number)
     lets = [f"let {v.name} : {v.type} := {values[v.name]}" for v in binder_variables(statement.binders)]  # fmt: skip
     lets += [f"let {d.name} : {d.type} := {d.value}" for d in scope.definitions]
@@ -476,19 +466,38 @@ def witness_theorem(
     conjuncts = [f"({prop})" for _, prop, _ in facts] + [f"¬ ({step.prop})"]
 
     header = "\n".join([f"theorem {name} :", *(f"    {line}" for line in lets), "    " + " ∧ ".join(conjuncts)])  # fmt: skip
-    proof = ["dsimp only"] if lets else []
-    negation = _first("", (*NUMERIC_TACTICS, "(push_neg; norm_num)"))
-    if not facts:
-        return header, [*proof, negation]
-    proof.append("refine ⟨" + ", ".join(["?_"] * len(conjuncts)) + "⟩")
+    # Repeat the lets locally so earlier facts can be referenced by name. The final
+    # conjunction is definitionally equal to the let-bound theorem statement.
+    proof = list(lets)
+    for d in scope.definitions:
+        proof.append(f"have {d.name}_def : {d.name} = {d.value} := rfl")
+    names = [v.name for v in binder_variables(statement.binders)]
+    names.extend(d.name for d in scope.definitions)
+    unfold = ", ".join(names)
+
+    def numeric(tactics: tuple[str, ...]) -> str:
+        if unfold:
+            tactics = (f"norm_num [{unfold}, min_def, max_def]", *tactics)
+        return _first("", tactics)
+
     for fact_name, prop, own_proof in facts:
-        proof += [f"· -- {fact_name} : {prop}", "  " + _first("", fact_tactics(prop, own_proof))]
-    proof += ["· -- the step fails here", "  " + negation]
+        tactics = fact_tactics(prop, own_proof)
+        script = _first("", tactics) if _FORALL.match(prop) else numeric(tactics)
+        proof.extend([f"have {fact_name} : {prop} := by", "  " + script])
+    proof.append(f"have h_failure : ¬ ({step.prop}) := by")
+    proof.append("  " + numeric((*NUMERIC_TACTICS, "(push_neg; norm_num)")))
+    if facts:
+        terms = ", ".join([n for n, _, _ in facts] + ["h_failure"])
+        proof.append("change " + " ∧ ".join(conjuncts))
+        proof.append(f"exact ⟨{terms}⟩")
+    else:
+        proof.append("exact h_failure")
     return header, proof
 
 
 def build_counterexample_file(
-    statement: FormalStatement, steps: list[FormalStep], candidates: dict[int, list[dict]]
+    statement: FormalStatement, steps: list[FormalStep], candidates: dict[int, list[dict]],
+    initial: LeanFile | None = None,
 ) -> tuple[LeanFile, dict[str, dict[str, str]]]:
     """One witness theorem per candidate assignment: ``step_k_cex_j``.
 
@@ -496,6 +505,9 @@ def build_counterexample_file(
     as "Counterexample: a = 1/2, b = 2".
     """
     builder = _FileBuilder()
+    if initial is not None:
+        builder.lines = initial.source.split("\n")
+        builder.declarations = list(initial.declarations)
     values_by_name: dict[str, dict[str, str]] = {}
     by_number = {s.number: s for s in steps}
     for number, assignments in candidates.items():

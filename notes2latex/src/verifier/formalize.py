@@ -3,7 +3,7 @@
 The LLM only *proposes* Lean. Lean decides, and the student confirms the statement, so a
 bad translation can make a step UNDECIDED but can never make a wrong step VERIFIED.
 
-Four kinds of request:
+Five kinds of request:
 
 * ``formalize_statement``: the problem as a theorem statement.
 * ``formalize_steps``: every step at once, so variable names stay consistent.
@@ -11,6 +11,7 @@ Four kinds of request:
   missing cast). Only those steps are sent back, with Lean's error, and only those may
   change: a translation Lean accepted is never rewritten, so a repair can't quietly
   weaken a claim until it becomes provable.
+* ``propose_hints``: short tactic scripts for claims the first proof pass missed.
 * ``propose_counterexamples``: concrete values that might break an undecided step. They
   are only candidates; Lean checks each one before any step is marked wrong.
 """
@@ -24,7 +25,7 @@ from agent.config import AgentConfig
 from agent.utils.steps import Step
 from agent.utils.text import strip_code_fences
 from clients.llm.client import acompletion
-from verifier.lean_source import UnsafeLeanError, check_fragment, check_name
+from verifier.lean_source import UnsafeLeanError, check_fragment, check_name, scope_of, step_context
 from verifier.models import Definition, FormalStatement, FormalStep, StatementCheck
 
 MAX_CANDIDATES = 3  # counterexample candidates per step
@@ -100,21 +101,42 @@ async def repair_steps(
     return [fixed.get(f.number, f) for f in formal]
 
 
+def _targets(statement: FormalStatement, formal: list[FormalStep], numbers: set[int]) -> list[dict]:
+    """Use exactly the binders Lean receives, including named assumptions and equations."""
+    return [
+        {
+            "number": f.number,
+            "claim": f.prop,
+            "context": step_context(statement, scope_of(formal, f.number)),
+        }
+        for f in formal if f.number in numbers and f.kind == "claim"
+    ]
+
+
+async def propose_hints(
+    statement: FormalStatement, formal: list[FormalStep], numbers: set[int], config: AgentConfig
+) -> dict[int, str]:
+    targets = _targets(statement, formal, numbers)
+    if not targets:
+        return {}
+    data = await _ask_json(config, _prompt("hints"), json.dumps({"steps": targets}, ensure_ascii=False))
+    hints = {}
+    for item in data.get("steps") or []:
+        if not isinstance(item, dict):
+            continue
+        number = _int(item.get("number"))
+        proof = item.get("proof")
+        if number in numbers and isinstance(proof, str) and len(proof) <= 800:
+            if safe := _safe_or_empty(proof):
+                hints[number] = safe
+    return hints
+
+
 async def propose_counterexamples(
     statement: FormalStatement, formal: list[FormalStep], numbers: set[int], config: AgentConfig
 ) -> dict[int, list[dict]]:
     """Step number -> up to MAX_CANDIDATES assignments ``{"a": "1/2", "b": "2"}`` to test."""
-    targets = [
-        {
-            "number": f.number,
-            "claim": f.prop,
-            "earlier_claims": [e.prop for e in formal if e.kind == "claim" and e.number < f.number],
-            "assumptions": [a for e in formal if e.number <= f.number for a in e.assumes],
-            "definitions": [vars(d) for e in formal if e.number <= f.number for d in e.defines],
-        }
-        for f in formal
-        if f.number in numbers and f.kind == "claim"
-    ]
+    targets = _targets(statement, formal, numbers)
     if not targets:
         return {}
     data = await _ask_json(

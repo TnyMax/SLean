@@ -8,7 +8,8 @@ The user message is a JSON object: for each step, the student's LaTeX (`latex`),
 
 ## Rules
 
-- Change only what Lean complained about. Typical fixes: add a cast such as `((n : ℤ) : ℝ)`, use a Mathlib name that exists (`Real.sqrt`, `Nat.Prime`, `Int.gcd`), put brackets around a subtraction or a division, give a definition the right type, or use a natural-number exponent (`x ^ 3`, never `x ^ (3 : ℝ)` and never a fractional power such as `x ^ (1/3 : ℝ)`).
+- Change only what Lean complained about. Typical fixes: add a cast such as `((n : ℤ) : ℝ)`, use a Mathlib name that exists (`Real.sqrt`, `Nat.Prime`, `Int.gcd`), put brackets around a subtraction or a division, give a definition the right type, or use a natural-number exponent (`x ^ 3`, never `x ^ (3 : ℝ)`).
+- **Powers and roots:** Use natural exponents for integer powers (`x ^ 3`). Translate indexed roots `\sqrt[n]{X}` as `(X) ^ ((1 : ℝ) / n)`. For example `\sqrt[3]{(a^2+1)(b^2+1)(c^2+1)}` becomes `((a ^ 2 + 1) * (b ^ 2 + 1) * (c ^ 2 + 1)) ^ ((1 : ℝ) / 3)`. Reserve `Real.sqrt` for square roots only. Never apply it to the radicand before taking the fractional power. Preserve the root and explicit real numerator during repairs.
 - Never fix the student's mathematics. If the student's claim is false, the repaired claim must be just as false.
 - Never weaken a claim to make it easier: no extra hypotheses, no `∨ True`, no dropped conditions.
 - Every `prop`, `type` and `value` is one line, with no comments, no commands and no `sorry`.

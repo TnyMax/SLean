@@ -4,7 +4,7 @@ The problem is this locked theorem:
 
     {{ signature }}
 
-The user message is a JSON object. For each step it gives the Lean `claim`, the `earlier_claims` the student had already made, the `assumptions` they made without proof (such as an ordering `a ≤ b`), and the `definitions` in scope (each defined name is equal to its value).
+Each target contains a `claim` and its full named Lean `context`. Satisfy every binder, including WLOG assumptions (e.g. wlog1, wlog2), earlier claims (s2, s3, …), and definition equations (d_def, …). Compute defined values from those equations. Never assign them independently. For a ≤ b ≤ c try boundary cases such as a = 1/2, b = 2, c = 2 when compatible with the hypotheses.
 
 ## What to find
 
