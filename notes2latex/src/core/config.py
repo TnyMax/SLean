@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     # Lean verification (env: NOTES2LATEX_LEAN_PROJECT_DIR, NOTES2LATEX_LEAN_TIMEOUT)
     # Lake project with Mathlib; found automatically unless set (see LEAN_PROJECT_CANDIDATES)
     lean_project_dir: Path | None = Field(default=None, validate_default=True)
+    lean_max_heartbeats: int = Field(default=400000, gt=0)
     lean_timeout: int = 900  # seconds for one `lake env lean` run
     lean_workers: int = 0  # Lean processes at once; 0 = automatic (half the CPU cores, max 4)
 
