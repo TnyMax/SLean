@@ -11,12 +11,16 @@ from fastapi.staticfiles import StaticFiles
 from api.v1.agent.routes import preamble_router, router as agent_router
 from api.v1.agent.verification_routes import router as verification_router
 from db.engine import init_db
+from verifier.lean_repl import shutdown
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
-    yield
+    try:
+        yield
+    finally:
+        await shutdown()
 
 
 app = FastAPI(
